@@ -1,7 +1,7 @@
 //! Builds a complete Phase 1 stick from an MDMA export, with no rekordbox involved.
 //!
 //! ```text
-//! cargo run --example mdma_export -- <mdma-export dir> <output root> [--date YYYY-MM-DD]
+//! cargo run --example mdma_export -- <mdma-export dir> <output root> [--date YYYY-MM-DD] [--artwork <dir>]
 //! ```
 //!
 //! The MDMA export directory holds:
@@ -18,7 +18,10 @@
 //!   bitrate as rekordbox computes it (rate × depth × channels / 1000), and its size from
 //!   the file's metadata; no audio is decoded;
 //! - its grid and cues from the timeline (cue labels are dropped in Phase 1);
-//! - [`Waveform::Flat`] and no artwork.
+//! - [`Waveform::Flat`];
+//! - with `--artwork <dir>`, the bytes of `<dir>/<k>.jpg` as its artwork, for manifest line
+//!   k (1-based), when that file exists; otherwise no artwork. The bytes are passed as given,
+//!   with no image processing; the builder refuses data that is not a JPEG.
 //!
 //! The XML's playlists (`NODE Type="1"`) are added at the root, folders flattened, with their
 //! tracks in XML order.
@@ -477,6 +480,54 @@ fn parse_date(text: &str) -> Option<ExportDate> {
     ExportDate::new(year, month, day)
 }
 
+/// The command line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Args {
+    dir: PathBuf,
+    root: PathBuf,
+    date: ExportDate,
+    artwork: Option<PathBuf>,
+}
+
+const USAGE: &str =
+    "usage: mdma_export <mdma-export dir> <output root> [--date YYYY-MM-DD] [--artwork <dir>]";
+
+/// Parses the arguments after the program name: the two paths, then `--date` and
+/// `--artwork`, each at most once, in either order. The error is the message to print.
+fn parse_args(args: &[String]) -> Result<Args, String> {
+    let [dir, root, flags @ ..] = args else {
+        return Err(USAGE.into());
+    };
+    let mut date = None;
+    let mut artwork = None;
+    let mut flags = flags.iter();
+    while let Some(flag) = flags.next() {
+        let value = flags.next().ok_or(USAGE)?;
+        match flag.as_str() {
+            "--date" if date.is_none() => {
+                date =
+                    Some(parse_date(value).ok_or("mdma_export: --date must be a YYYY-MM-DD date")?);
+            }
+            "--artwork" if artwork.is_none() => artwork = Some(PathBuf::from(value)),
+            _ => return Err(USAGE.into()),
+        }
+    }
+    let default = || ExportDate::new(DEFAULT_DATE.0, DEFAULT_DATE.1, DEFAULT_DATE.2);
+    Ok(Args {
+        dir: dir.into(),
+        root: root.into(),
+        date: date.or_else(default).expect("the default date is valid"),
+        artwork,
+    })
+}
+
+/// The artwork of manifest line `number` (1-based): `<dir>/<number>.jpg`, when that file
+/// exists.
+fn artwork_path(dir: &Path, number: usize) -> Option<PathBuf> {
+    let path = dir.join(format!("{number}.jpg"));
+    path.is_file().then_some(path)
+}
+
 /// An MDMA export, ready to build: the builder with every track and playlist added, and
 /// each track's audio file.
 #[derive(Debug)]
@@ -490,7 +541,7 @@ struct Prepared {
 
 /// Reads the MDMA export in `dir` and adds its tracks and playlists to a builder. Reads the
 /// AIFF headers and the files' metadata, never their audio.
-fn prepare(dir: &Path, date: ExportDate) -> Result<Prepared, String> {
+fn prepare(dir: &Path, date: ExportDate, artwork: Option<&Path>) -> Result<Prepared, String> {
     let manifest = fs::read_to_string(dir.join("manifest.tsv"))
         .map_err(|e| format!("cannot read manifest.tsv: {e}"))?;
     let manifest = parse_manifest(&manifest)?;
@@ -519,7 +570,12 @@ fn prepare(dir: &Path, date: ExportDate) -> Result<Prepared, String> {
         let timeline: Value = serde_json::from_str(&timeline)
             .map_err(|e| fail(format!("the timeline is not JSON: {e}")))?;
         let file_name = line.audio.rsplit('/').next().unwrap_or_default();
-        let track = new_track(xml, aiff, size, file_name, &timeline).map_err(fail)?;
+        let image = artwork
+            .and_then(|dir| artwork_path(dir, number))
+            .map(fs::read)
+            .transpose()
+            .map_err(|e| fail(format!("cannot read the artwork: {e}")))?;
+        let track = new_track(xml, aiff, size, file_name, &timeline, image).map_err(fail)?;
         let id = builder
             .add_track(track)
             .map_err(|e| fail(format!("the builder refuses it: {e}")))?;
@@ -556,6 +612,7 @@ fn new_track(
     file_size: u64,
     file_name: &str,
     timeline: &Value,
+    artwork: Option<Vec<u8>>,
 ) -> Result<NewTrack, String> {
     if xml.kind != "AIFF File" {
         return Err("only AIFF files are supported".into());
@@ -602,7 +659,7 @@ fn new_track(
         hot_cues: cues.hot,
         memory_cues: cues.memory,
         waveform: Waveform::Flat,
-        artwork: None,
+        artwork,
         date_added,
         ..NewTrack::default()
     })
@@ -643,13 +700,18 @@ fn copy_new(source: &Path, target: &Path) -> io::Result<u64> {
 }
 
 /// Builds the stick for the MDMA export in `dir` under the fresh `root`.
-fn run(dir: &Path, root: &Path, date: ExportDate) -> Result<Summary, String> {
+fn run(
+    dir: &Path,
+    root: &Path,
+    date: ExportDate,
+    artwork: Option<&Path>,
+) -> Result<Summary, String> {
     for top in ["PIONEER", "Contents"] {
         if root.join(top).exists() {
             return Err(format!("the output root already holds {top}/; refusing"));
         }
     }
-    let prepared = prepare(dir, date)?;
+    let prepared = prepare(dir, date, artwork)?;
     let export: Export = prepared
         .builder
         .build()
@@ -680,25 +742,15 @@ fn run(dir: &Path, root: &Path, date: ExportDate) -> Result<Summary, String> {
 }
 
 fn main() -> ExitCode {
-    let usage = "usage: mdma_export <mdma-export dir> <output root> [--date YYYY-MM-DD]";
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (date, rest) = match &args[..] {
-        [dir, root] => (
-            ExportDate::new(DEFAULT_DATE.0, DEFAULT_DATE.1, DEFAULT_DATE.2),
-            [dir, root],
-        ),
-        [dir, root, flag, date] if flag == "--date" => (parse_date(date), [dir, root]),
-        _ => {
-            eprintln!("{usage}");
+    let args = match parse_args(&args) {
+        Ok(args) => args,
+        Err(message) => {
+            eprintln!("{message}");
             return ExitCode::from(2);
         }
     };
-    let Some(date) = date else {
-        eprintln!("mdma_export: --date must be a YYYY-MM-DD date");
-        return ExitCode::from(2);
-    };
-    let [dir, root] = rest;
-    match run(Path::new(dir), Path::new(root), date) {
+    match run(&args.dir, &args.root, args.date, args.artwork.as_deref()) {
         Ok(summary) => {
             println!("{summary}");
             ExitCode::SUCCESS
@@ -1046,6 +1098,65 @@ mod tests {
         assert_eq!(parse_date(""), None);
     }
 
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|&a| a.to_owned()).collect()
+    }
+
+    #[test]
+    fn the_arguments_take_date_and_artwork_in_either_order() {
+        let default = ExportDate::new(2000, 1, 1).unwrap();
+        let date = ExportDate::new(2026, 11, 19).unwrap();
+        let args = |dir: &str, root: &str, date, artwork: Option<&str>| Args {
+            dir: dir.into(),
+            root: root.into(),
+            date,
+            artwork: artwork.map(PathBuf::from),
+        };
+        assert_eq!(
+            parse_args(&strings(&["d", "r"])).unwrap(),
+            args("d", "r", default, None)
+        );
+        assert_eq!(
+            parse_args(&strings(&["d", "r", "--date", "2026-11-19"])).unwrap(),
+            args("d", "r", date, None)
+        );
+        assert_eq!(
+            parse_args(&strings(&["d", "r", "--artwork", "a"])).unwrap(),
+            args("d", "r", default, Some("a"))
+        );
+        let want = args("d", "r", date, Some("a"));
+        let both = ["d", "r", "--date", "2026-11-19", "--artwork", "a"];
+        assert_eq!(parse_args(&strings(&both)).unwrap(), want);
+        let swapped = ["d", "r", "--artwork", "a", "--date", "2026-11-19"];
+        assert_eq!(parse_args(&strings(&swapped)).unwrap(), want);
+        // Bad dates, missing values, repeats, unknown flags and missing paths are refused.
+        let refused = [
+            &["d", "r", "--date", "2026-02-30"][..],
+            &["d", "r", "--date"],
+            &["d", "r", "--artwork"],
+            &["d", "r", "--artwork", "a", "--artwork", "b"],
+            &["d", "r", "--date", "2026-11-19", "--date", "2026-11-19"],
+            &["d", "r", "--colour", "x"],
+            &["d"],
+            &["d", "r", "x"],
+        ];
+        for bad in refused {
+            assert!(parse_args(&strings(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn row_k_takes_the_artwork_k_jpg_when_it_exists() {
+        let dir = std::env::temp_dir().join(format!("mdma_export-artwork-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("2.jpg"), b"\xff\xd8").unwrap();
+        fs::create_dir_all(dir.join("3.jpg")).unwrap();
+        let found = [1, 2, 3].map(|k| artwork_path(&dir, k));
+        fs::remove_dir_all(&dir).unwrap();
+        // Only a file counts, not a directory of that name.
+        assert_eq!(found, [None, Some(dir.join("2.jpg")), None]);
+    }
+
     fn sample_timeline() -> Value {
         serde_json::from_str(
             r#"{"duration_ms":10000,"cues":[{"at_ms":5,"kind":"hot","label":null,"index":1}],
@@ -1069,6 +1180,7 @@ mod tests {
             100,
             "T % 1.aiff",
             &sample_timeline(),
+            None,
         )
         .unwrap();
         let want = NewTrack {
@@ -1106,9 +1218,32 @@ mod tests {
             200,
             "Twö.aiff",
             &sample_timeline(),
+            None,
         )
         .unwrap();
         assert_eq!((two.key.as_str(), two.year, two.date_added), ("", 0, None));
+    }
+
+    #[test]
+    fn a_track_with_artwork_bytes_gets_them_as_given() {
+        let library = parse_xml(XML).unwrap();
+        let aiff = AiffInfo {
+            channels: 2,
+            frames: 1,
+            sample_rate: 44_100,
+            depth: 16,
+        };
+        let image = b"\xff\xd8\xff\xe0 not decoded".to_vec();
+        let track = new_track(
+            &library.tracks[0],
+            aiff,
+            1,
+            "a.aiff",
+            &sample_timeline(),
+            Some(image.clone()),
+        )
+        .unwrap();
+        assert_eq!(track.artwork, Some(image));
     }
 
     #[test]
@@ -1125,25 +1260,26 @@ mod tests {
             kind: "MP3 File".into(),
             ..library.tracks[0].clone()
         };
-        assert!(new_track(&mp3, aiff, 1, "a.aiff", &timeline).is_err());
+        assert!(new_track(&mp3, aiff, 1, "a.aiff", &timeline, None).is_err());
         let big = new_track(
             &library.tracks[0],
             aiff,
             u64::from(u32::MAX) + 1,
             "a.aiff",
             &timeline,
+            None,
         );
         assert!(big.is_err(), "a file over 4 GiB");
         let rated = XmlTrack {
             rating: 50,
             ..library.tracks[0].clone()
         };
-        assert!(new_track(&rated, aiff, 1, "a.aiff", &timeline).is_err());
+        assert!(new_track(&rated, aiff, 1, "a.aiff", &timeline, None).is_err());
         let coloured = XmlTrack {
             colour: "0xFF0000".into(),
             ..library.tracks[0].clone()
         };
-        assert!(new_track(&coloured, aiff, 1, "a.aiff", &timeline).is_err());
+        assert!(new_track(&coloured, aiff, 1, "a.aiff", &timeline, None).is_err());
     }
 
     #[test]
@@ -1153,7 +1289,7 @@ mod tests {
             return;
         }
         let date = ExportDate::new(2000, 1, 1).unwrap();
-        let err = run(Path::new("/nonexistent"), &root, date).unwrap_err();
+        let err = run(Path::new("/nonexistent"), &root, date, None).unwrap_err();
         assert!(err.contains("already holds PIONEER/"), "{err}");
     }
 
@@ -1491,7 +1627,7 @@ mod tests {
                 return;
             };
             let date = ExportDate::new(2026, 11, 19).unwrap();
-            let prepared = prepare(&dir, date).expect("prepares");
+            let prepared = prepare(&dir, date, None).expect("prepares");
             let export = prepared.builder.build().expect("the export builds");
             let ours = load(export.file(&export_pdb_path()).expect("export.pdb"));
             let manifest =
