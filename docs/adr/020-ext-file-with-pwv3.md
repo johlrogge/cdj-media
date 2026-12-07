@@ -43,8 +43,11 @@ Its tags, in rekordbox's order, are `PPTH PWV3 PCOB(hot) PCOB(memory)`:
 ### PWV3
 
 - **Entries:** one byte per entry, with height and whiteness packed as in djl-analysis.
-- **Count:** `ceil(ms · 3 / 20)`, which is 150 per second rounded up. It is exact against
-  the AIFF frame counts of all 6 hw1 tracks.
+- **Count:** `ceil(frames · 150 / rate)`, which is 150 per second of the exact length rounded
+  up, `WaveformDetail::entries_for(frames, rate)`. It is exact against the AIFF frame counts
+  of all 6 hw1 tracks. ~~`ceil(ms · 3 / 20)`~~ (amended, issue #2): from whole milliseconds
+  the count is one short when the exact length lies just past a multiple of 20 ms, about 1
+  track in 10, so the builder takes the frames (ADR-018).
 - **Content:** a new `WaveformDetail` input. `Waveform::Flat` gives a flat detail too, with
   rekordbox's silence value `0xe0` (height 0, whiteness 7). As with the overview, the
   placeholder is what rekordbox writes for silence.

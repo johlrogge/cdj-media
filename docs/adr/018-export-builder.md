@@ -24,7 +24,8 @@ is 018.
 
 - **No file IO for audio.** The builder never reads or copies audio. For each track it
   reports the `ContentPath` the caller must copy the audio file to. The caller supplies what
-  only the audio knows: file size, exact duration, sample rate, depth, bitrate and format.
+  only the audio knows: file size, exact length in sample frames, sample rate, depth,
+  bitrate and format.
 - **Output in memory.** `build()` returns an `Export`, which holds:
   - a map from `StickPath` to bytes: `/PIONEER/rekordbox/export.pdb`, one `.DAT` per track,
     and the artwork JPEGs;
@@ -71,8 +72,12 @@ Paths come from the library, never from the caller:
 
 ### Track content
 
-- **Duration:** the caller gives the exact length in ms. The grid uses it unchanged. This
-  settles ADR-014's padding question: no padding. The row gets `floor(ms / 1000)`.
+- **Duration:** ~~the caller gives the exact length in ms.~~ Amended (issue #2): the caller
+  gives the exact length as a frame count, `NewTrack::frames`, at `sample_rate`; whole
+  milliseconds lose up to a PWV3 entry (ADR-020). The builder derives everything else in
+  one place: the PWV3 count `ceil(frames · 150 / rate)`, the length
+  `ms = floor(frames · 1000 / rate)`, which the grid uses unchanged, and the row's
+  `floor(ms / 1000)`. This settles ADR-014's padding question: no padding.
 - **Grid** (`Grid`):
   - `None` writes an empty PQTZ and tempo 0. This is a normal case.
   - `Constant { first_beat, tempo }` goes through `constant_tempo` with the track's duration.
@@ -123,7 +128,8 @@ problem is reported where it first shows:
   - a `Constant` grid with tempo 0;
   - a colour the database has no row for;
   - a cue type other than a point or a loop;
-  - a duration of 65,536 s or more, which overflows the row's seconds field.
+  - a sample rate of 0, at which frames have no length;
+  - a length of 65,536 s or more, which overflows the row's seconds field.
 - **`LengthOverflow`** for a track row, or a new artist, album, genre, label or key row, that
   can't fit on an empty page. The check is `Database::check_fits`, which uses the writer's
   own packing rule.
@@ -160,12 +166,14 @@ This reverses ADR-016's note that it stays crate-private.
 - **tags:** title, artist, album, album artist, composer, remixer, original artist, lyricist,
   genre, label, key, comment, mix name and ISRC as text; year, release date, track number,
   disc number, rating, colour and play count;
-- **audio metadata:** file name, `AudioFormat`, file size, duration in ms, sample rate,
-  depth and bitrate;
+- **audio metadata:** file name, `AudioFormat`, file size, the exact length as a frame count
+  (`frames: u64`, amended by issue #2 from a duration in ms), sample rate, depth and
+  bitrate;
 - **analysis:** `Grid`, hot cues, memory cues, `Waveform`, and artwork as `Option<Vec<u8>>`;
 - **dates:** optional.
 
-`NewTrack::default()` has the format `Aiff`. The file extension is not checked against the
+`NewTrack::default()` has the format `Aiff`, and a sample rate of 0, which `add_track`
+refuses, so callers set one. The file extension is not checked against the
 `AudioFormat`. `ExportDate::new(y, m, d)` returns `None` for a date that isn't on the
 calendar.
 
@@ -205,7 +213,10 @@ The test checks two things:
 Documented differences:
 - ~~slot 14 is derived from the id, not hashed;~~ superseded by ADR-019: slot 14 is hashed
   as rekordbox hashes it, and the rebuilt rows equal the fixture's exactly;
-- the duration, if `floor(ms/1000)` of the supplied length differs from the row.
+- the duration, if `floor(ms/1000)` of the supplied length differs from the row. The
+  fixture holds no audio, so each track gets the frames `min(floor(count · rate / 150),
+  (seconds + 1) · rate − 1)` of its PWV3 count and row seconds, which give back both; the
+  cap is for the whole-second tracks, whose rows are a second short.
 
 The fixture holds no artwork images, so the test supplies a stand-in JPEG and compares only
 the artwork rows.
