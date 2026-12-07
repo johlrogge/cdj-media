@@ -79,7 +79,8 @@ fn track(artist: &str, album: &str, file_name: &str) -> NewTrack {
         album: album.into(),
         file_name: file_name.into(),
         file_size: 12_345_678,
-        duration: Millis::new(201_999),
+        // 201,999.002 ms.
+        frames: 8_908_156,
         sample_rate: 44_100,
         sample_depth: 16,
         bitrate: 1_411,
@@ -145,11 +146,8 @@ fn a_track_gets_a_row_a_dat_and_an_audio_destination_that_agree() {
     assert_eq!(dat(&export, id).path(), Some(row.file_path()));
 
     // Waveform::Flat: rekordbox's silent detail, 150 entries a second of the exact
-    // duration, 201,999 ms.
-    let expected = AnlzFile::track_ext(
-        audio_path_tag(&content),
-        WaveformDetail::flat(0, Millis::new(201_999)),
-    );
+    // length, 8,908,156 frames at 44.1 kHz: ceil(30,299.85).
+    let expected = AnlzFile::track_ext(audio_path_tag(&content), WaveformDetail::flat(0, 30_300));
     assert_eq!(ext(&export, id), expected);
     let detail = ext(&export, id).waveform_detail().unwrap().clone();
     assert_eq!(detail.data(), vec![0xe0; 30_300]);
@@ -193,18 +191,19 @@ fn ext_cue_lists_are_empty_even_when_the_track_has_cues() {
 }
 
 /// Every track's `.EXT` holds its `.DAT`'s `PPTH`, empty cue lists, and a detail of
-/// `WaveformDetail::entries_for` its duration.
+/// `WaveformDetail::entries_for` its frames.
 #[test]
 fn each_track_gets_an_ext_that_agrees_with_its_dat() {
     let mut builder = ExportBuilder::new(date());
-    let durations = [201_999, 1_000, 21, 0];
-    let ids: Vec<TrackId> = durations
+    // At 44.1 kHz: 201,999 ms, 1 s, 21 ms, 133.9 ms (issue #2) and nothing.
+    let lengths = [8_908_156, 44_100, 927, 5_905, 0];
+    let ids: Vec<TrackId> = lengths
         .iter()
         .enumerate()
-        .map(|(i, &ms)| {
+        .map(|(i, &frames)| {
             builder
                 .add_track(NewTrack {
-                    duration: Millis::new(ms),
+                    frames,
                     hot_cues: vec![(HotCueSlot::C, point(300)), (HotCueSlot::A, point(9))],
                     memory_cues: vec![point(900), looped(50, 60)],
                     ..track("A", "B", &format!("{i}.aiff"))
@@ -217,13 +216,15 @@ fn each_track_gets_an_ext_that_agrees_with_its_dat() {
         crate::anlz::Tag::Cues(CueList::hot([])),
         crate::anlz::Tag::Cues(CueList::memory([])),
     ];
-    for (&id, ms) in ids.iter().zip(durations) {
+    let counts = [30_300, 150, 4, 21, 0];
+    for ((&id, frames), count) in ids.iter().zip(lengths).zip(counts) {
         let (dat, ext) = (dat(&export, id), ext(&export, id));
-        assert_eq!(ext.tags()[0], dat.tags()[0], "{ms} ms: PPTH");
+        assert_eq!(ext.tags()[0], dat.tags()[0], "{frames} frames: PPTH");
         let lists: Vec<_> = ext.tags_with(FourCc::PCOB).cloned().collect();
-        assert_eq!(lists, empty, "{ms} ms");
+        assert_eq!(lists, empty, "{frames} frames");
         let entries = ext.waveform_detail().unwrap().data().len();
-        assert_eq!(entries, WaveformDetail::entries_for(Millis::new(ms)));
+        assert_eq!(Some(entries), WaveformDetail::entries_for(frames, 44_100));
+        assert_eq!(entries, count, "{frames} frames");
     }
     assert_eq!(export.files().count(), 1 + 2 * ids.len());
 }
@@ -301,7 +302,8 @@ fn a_constant_grid_is_expanded_over_the_exact_duration() {
     let mut builder = ExportBuilder::new(date());
     let id = builder
         .add_track(NewTrack {
-            duration: Millis::new(1_999),
+            // 1,999.002 ms at 44.1 kHz: the grid's length is 1,999 ms, rounded down.
+            frames: 88_156,
             grid: Grid::Constant {
                 first_beat: Millis::new(100),
                 tempo: Bpm::from_centi(12_800),
@@ -370,12 +372,12 @@ fn envelope(n: u16) -> Envelope {
 /// `from_envelope` constructors.
 #[test]
 fn an_envelope_is_mapped_into_the_dat_and_the_ext() {
-    // 1,000 ms: 150 entries.
+    // 1 s: 150 entries.
     let envelope = envelope(150);
     let mut builder = ExportBuilder::new(date());
     let id = builder
         .add_track(NewTrack {
-            duration: Millis::new(1_000),
+            frames: 44_100,
             waveform: Waveform::Envelope(envelope.clone()),
             ..track("A", "B", "c.aiff")
         })
@@ -398,8 +400,11 @@ fn an_envelope_is_mapped_into_the_dat_and_the_ext() {
 /// An envelope of another length than the track's PWV3 is refused, before anything changes.
 #[test]
 fn an_envelope_of_another_length_than_the_duration_is_refused() {
-    // `bad()` is 201,999 ms long: 30,300 entries.
-    assert_eq!(WaveformDetail::entries_for(bad().duration), 30_300);
+    // `bad()` is 8,908,156 frames at 44.1 kHz long: 30,300 entries.
+    assert_eq!(
+        WaveformDetail::entries_for(bad().frames, bad().sample_rate),
+        Some(30_300)
+    );
     for n in [0, 30_299, 30_301] {
         let waveform = Waveform::Envelope(envelope(n));
         assert_refused(NewTrack { waveform, ..bad() }, "waveform envelope length");
@@ -408,6 +413,36 @@ fn an_envelope_of_another_length_than_the_duration_is_refused() {
     let waveform = Waveform::Envelope(envelope(30_300));
     let mut builder = ExportBuilder::new(date());
     assert!(builder.add_track(NewTrack { waveform, ..bad() }).is_ok());
+}
+
+/// Issue #2: an envelope of `ceil(frames · 150 / rate)` entries is accepted even where the
+/// count from whole milliseconds is one fewer. 5,905 frames at 44.1 kHz are 133.9 ms: 21
+/// entries, though `ceil(133 · 3 / 20)` is 20.
+#[test]
+fn an_envelope_counted_from_the_frames_is_accepted() {
+    let short = |waveform| NewTrack {
+        frames: 5_905,
+        waveform,
+        ..bad()
+    };
+    let mut builder = ExportBuilder::new(date());
+    let added = builder.add_track(short(Waveform::Envelope(envelope(21))));
+    assert!(added.is_ok(), "{added:?}");
+    let waveform = Waveform::Envelope(envelope(20));
+    assert_refused(short(waveform), "waveform envelope length");
+}
+
+/// The frames are counted at the sample rate, so a rate of 0 is refused.
+#[test]
+fn a_sample_rate_of_zero_is_refused() {
+    for frames in [0, 44_100] {
+        let track = NewTrack {
+            frames,
+            sample_rate: 0,
+            ..bad()
+        };
+        assert_refused(track, "track sample rate");
+    }
 }
 
 fn point(ms: u32) -> CueSpan {
@@ -527,13 +562,15 @@ fn a_constant_grid_of_tempo_zero_is_refused() {
 
 #[test]
 fn a_duration_past_the_rows_seconds_is_refused() {
-    let duration = Millis::new(65_536_000);
-    assert_refused(NewTrack { duration, ..bad() }, "track duration");
-    let fits = Millis::new(65_535_999);
+    // 65,536 s at 44.1 kHz.
+    let too_long = 65_536 * 44_100;
+    for frames in [too_long, u64::MAX] {
+        assert_refused(NewTrack { frames, ..bad() }, "track duration");
+    }
     let mut builder = ExportBuilder::new(date());
     let id = builder
         .add_track(NewTrack {
-            duration: fits,
+            frames: too_long - 1,
             ..bad()
         })
         .unwrap();
@@ -649,7 +686,8 @@ fn a_constant_grid_without_beats_keeps_its_tempo() {
     let mut builder = ExportBuilder::new(date());
     let id = builder
         .add_track(NewTrack {
-            duration: Millis::new(50),
+            // 50 ms at 44.1 kHz.
+            frames: 2_205,
             grid: Grid::Constant {
                 first_beat: Millis::new(100),
                 tempo: Bpm::from_centi(12_800),

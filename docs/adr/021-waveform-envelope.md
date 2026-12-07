@@ -32,7 +32,9 @@ Both are refused with `ValueOutOfRange`, at different points:
 - `Envelope::new` refuses band lengths that differ from `peak`'s, and any value outside
   0..=1 or NaN. The fields are private, so an invalid envelope can't exist.
 - `add_track` refuses an envelope whose length isn't the track's PWV3 count,
-  `ceil(ms·3/20)`, before anything changes.
+  `ceil(frames·150/rate)` of `NewTrack::frames` and `sample_rate`, before anything changes.
+  (Amended, issue #2: it was `ceil(ms·3/20)` of a length in whole ms, which refused a
+  correct envelope for about 1 track in 10.)
 
 ### Mapping (calibrated)
 

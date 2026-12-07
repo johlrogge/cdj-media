@@ -14,7 +14,7 @@ use crate::error::EncodeError;
 /// full-band peak from 0 to 1, with optional band peaks (ADR-021).
 ///
 /// The crate analyses no audio: the caller supplies the envelope, whose length is
-/// [`WaveformDetail::entries_for`] the track's duration. Every value is within 0..=1 and
+/// [`WaveformDetail::entries_for`] the track's frames and sample rate. Every value is within 0..=1 and
 /// none is NaN, and the bands, if any, have one entry per peak: [`new`](Self::new) refuses
 /// anything else.
 ///

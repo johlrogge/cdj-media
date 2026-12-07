@@ -125,22 +125,25 @@ pub enum Grid {
 pub enum Waveform {
     /// A flat placeholder, the default, what rekordbox writes for a silent track:
     /// [`WaveformPreview::flat`] of height 2, [`TinyWaveformPreview::flat`] of height 1 and
-    /// [`WaveformDetail::flat`] of height 0 over the track's duration (ADR-020).
+    /// [`WaveformDetail::flat`] of height 0 and of [`WaveformDetail::entries_for`] the
+    /// track's frames (ADR-020).
     #[default]
     Flat,
-    /// Waveforms as given. The detail's length is not checked against the duration; see
+    /// Waveforms as given. The detail's length is not checked against the track's; see
     /// [`WaveformDetail::entries_for`] for rekordbox's.
     Previews(WaveformPreview, TinyWaveformPreview, WaveformDetail),
     /// The caller's envelope, mapped by [`WaveformPreview::from_envelope`],
     /// [`TinyWaveformPreview::from_envelope`] and [`WaveformDetail::from_envelope`]
-    /// (ADR-021). Its length must be [`WaveformDetail::entries_for`] the track's duration.
+    /// (ADR-021). Its length must be [`WaveformDetail::entries_for`] the track's frames and
+    /// sample rate.
     Envelope(Envelope),
 }
 
 /// What the caller knows about one track, for [`ExportBuilder::add_track`].
 ///
 /// [`Default`] gives empty text, zeros, no colour, [`AudioFormat::Aiff`], [`Grid::None`], no
-/// cues, [`Waveform::Flat`], no artwork and no dates of its own.
+/// cues, [`Waveform::Flat`], no artwork and no dates of its own. Its sample rate of 0 is
+/// refused, so a caller sets one.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct NewTrack {
     /// Title.
@@ -185,9 +188,12 @@ pub struct NewTrack {
     pub format: AudioFormat,
     /// The audio file's size in bytes.
     pub file_size: u32,
-    /// The exact length of the audio.
-    pub duration: Millis,
-    /// Sample rate in Hz.
+    /// The exact length of the audio, in sample frames (samples per channel) at
+    /// [`sample_rate`](Self::sample_rate). The builder derives from it the `PWV3` length,
+    /// [`WaveformDetail::entries_for`] the frames; the constant grid's length,
+    /// `floor(frames · 1000 / rate)` ms; and the row's whole seconds of that.
+    pub frames: u64,
+    /// Sample rate in Hz; not 0.
     pub sample_rate: u32,
     /// Sample depth in bits.
     pub sample_depth: u16,
@@ -258,7 +264,8 @@ impl ExportBuilder {
     /// through the `find_or_insert_*` methods of [`Database`] exactly as given. The row's
     /// tempo is the grid's: [`Grid::Constant`]'s tempo even when the track is too short for
     /// a beat, the first beat's of [`Grid::Beats`], 0 otherwise. Its duration is the whole
-    /// seconds of [`NewTrack::duration`].
+    /// seconds of `floor(frames · 1000 / rate)` ms, from [`NewTrack::frames`] and
+    /// [`NewTrack::sample_rate`].
     ///
     /// Whatever [`build`](Self::build) would refuse about the track is refused here.
     ///
@@ -271,11 +278,13 @@ impl ExportBuilder {
     /// - artwork that doesn't start with the JPEG SOI marker (`"artwork"`);
     /// - a file name without an extension once sanitised (`"audio file name"`);
     /// - [`Grid::Constant`] of tempo 0 (`"grid tempo"`);
-    /// - a duration of 65,536 s or more (`"track duration"`);
+    /// - a sample rate of 0 (`"track sample rate"`);
+    /// - a length of 65,536 s or more (`"track duration"`);
     /// - a colour the database has no row for (`"track color"`);
     /// - a 10,001st track in one analysis folder, past `ANLZ9999` (`"analysis file number"`);
     /// - [`Waveform::Envelope`] of another length than
-    ///   [`WaveformDetail::entries_for`] the duration (`"waveform envelope length"`);
+    ///   [`WaveformDetail::entries_for`] the frames and sample rate
+    ///   (`"waveform envelope length"`);
     ///
     /// [`EncodeError::LengthOverflow`] (`"pdb page heap"`) when the track's row, or the row
     /// of one of its names, doesn't fit an empty page, as [`Database::to_pdb`] would refuse
@@ -309,15 +318,16 @@ impl ExportBuilder {
                 context: "analysis file number",
             })?;
         let (dat_path, ext_path) = (anlz_path.dat(), anlz_path.ext());
+        let length = TrackLength::new(track.frames, track.sample_rate)?;
         let (preview, tiny, detail) = match track.waveform {
             Waveform::Flat => (
                 WaveformPreview::flat(FLAT_PREVIEW_HEIGHT),
                 TinyWaveformPreview::flat(FLAT_TINY_PREVIEW_HEIGHT),
-                WaveformDetail::flat(FLAT_DETAIL_HEIGHT, track.duration),
+                WaveformDetail::flat(FLAT_DETAIL_HEIGHT, length.entries),
             ),
             Waveform::Previews(preview, tiny, detail) => (preview, tiny, detail),
             Waveform::Envelope(envelope) => {
-                if envelope.peak().len() != WaveformDetail::entries_for(track.duration) {
+                if envelope.peak().len() != length.entries {
                     return Err(EncodeError::ValueOutOfRange {
                         context: "waveform envelope length",
                     });
@@ -334,7 +344,7 @@ impl ExportBuilder {
         let (grid, tempo) = match track.grid {
             Grid::None => (BeatGrid::new(vec![]), Bpm::from_centi(0)),
             Grid::Constant { first_beat, tempo } => {
-                let grid = ConstantGrid::new(first_beat, tempo, track.duration).ok_or(
+                let grid = ConstantGrid::new(first_beat, tempo, length.duration).ok_or(
                     EncodeError::ValueOutOfRange {
                         context: "grid tempo",
                     },
@@ -361,11 +371,6 @@ impl ExportBuilder {
             tiny,
         )?
         .to_bytes()?;
-        let duration = u16::try_from(track.duration.get() / 1000).map_err(|_| {
-            EncodeError::ValueOutOfRange {
-                context: "track duration",
-            }
-        })?;
 
         let date = |own: Option<ExportDate>| own.unwrap_or(self.date).to_string();
         // The row without the references the database allocates, which no row error
@@ -379,7 +384,7 @@ impl ExportBuilder {
             disc_number: track.disc_number,
             year: track.year,
             sample_depth: track.sample_depth,
-            duration,
+            duration: length.seconds,
             color_id: track.color,
             rating: track.rating,
             file_type: track.format.file_type(),
@@ -541,6 +546,49 @@ impl ExportBuilder {
         Ok(Export {
             files,
             destinations: self.destinations.clone(),
+        })
+    }
+}
+
+/// What the builder derives from a track's exact length, [`NewTrack::frames`] at
+/// [`NewTrack::sample_rate`]: the one place it is derived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TrackLength {
+    /// The `PWV3` entries, [`WaveformDetail::entries_for`] the frames:
+    /// `ceil(frames · 150 / rate)`.
+    entries: usize,
+    /// The length in whole milliseconds, rounded down, `floor(frames · 1000 / rate)`: the
+    /// length of a constant grid.
+    duration: Millis,
+    /// The row's whole seconds of `duration`, rounded down.
+    seconds: u16,
+}
+
+impl TrackLength {
+    /// The length of `frames` sample frames at `sample_rate` Hz.
+    ///
+    /// # Errors
+    ///
+    /// [`EncodeError::ValueOutOfRange`] for a sample rate of 0 (`"track sample rate"`) and a
+    /// length of 65,536 s or more (`"track duration"`), which overflows the row's seconds.
+    fn new(frames: u64, sample_rate: u32) -> Result<Self, EncodeError> {
+        if sample_rate == 0 {
+            return Err(EncodeError::ValueOutOfRange {
+                context: "track sample rate",
+            });
+        }
+        let ms = u128::from(frames) * 1000 / u128::from(sample_rate);
+        let seconds = u16::try_from(ms / 1000).map_err(|_| EncodeError::ValueOutOfRange {
+            context: "track duration",
+        })?;
+        // Under 65,536,000 ms: frames below 65,536 · rate, so at most 65,536 · 150 entries.
+        let duration = Millis::new(u32::try_from(ms).expect("under 65,536,000 ms"));
+        let entries =
+            WaveformDetail::entries_for(frames, sample_rate).expect("at most 9,830,400 entries");
+        Ok(Self {
+            entries,
+            duration,
+            seconds,
         })
     }
 }
