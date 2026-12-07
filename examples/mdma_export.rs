@@ -1,7 +1,7 @@
 //! Builds a complete Phase 1 stick from an MDMA export, with no rekordbox involved.
 //!
 //! ```text
-//! cargo run --example mdma_export -- <mdma-export dir> <output root> [--date YYYY-MM-DD] [--artwork <dir>]
+//! cargo run --example mdma_export -- <mdma-export dir> <output root> [--date YYYY-MM-DD] [--artwork <dir>] [--envelopes <dir>]
 //! ```
 //!
 //! The MDMA export directory holds:
@@ -18,7 +18,11 @@
 //!   bitrate as rekordbox computes it (rate × depth × channels / 1000), and its size from
 //!   the file's metadata; no audio is decoded;
 //! - its grid and cues from the timeline (cue labels are dropped in Phase 1);
-//! - [`Waveform::Flat`];
+//! - [`Waveform::Flat`]; or with `--envelopes <dir>`, [`Waveform::Envelope`] of
+//!   `<dir>/<k>.waveform.json` for manifest line k (1-based), when that file exists. It is
+//!   MDMA's envelope JSON: its `peak` and its `low`, `mid` and `high` bands are taken, other
+//!   keys ignored. It is refused unless its `format` is `"mdma-waveform-envelope"`, its
+//!   `per_second` 150, and its `frames` and `sample_rate` the AIFF's;
 //! - with `--artwork <dir>`, the bytes of `<dir>/<k>.jpg` as its artwork, for manifest line
 //!   k (1-based), when that file exists; otherwise no artwork. The bytes are passed as given,
 //!   with no image processing; the builder refuses data that is not a JPEG.
@@ -38,7 +42,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use cdj_media::anlz::{CueSpan, HotCueSlot};
+use cdj_media::anlz::{Bands, CueSpan, Envelope, HotCueSlot};
 use cdj_media::encoding::{Bpm, Millis};
 use cdj_media::export::{AudioFormat, Export, ExportBuilder, ExportDate, Grid, NewTrack, Waveform};
 use cdj_media::layout::ContentPath;
@@ -489,19 +493,21 @@ struct Args {
     root: PathBuf,
     date: ExportDate,
     artwork: Option<PathBuf>,
+    envelopes: Option<PathBuf>,
 }
 
-const USAGE: &str =
-    "usage: mdma_export <mdma-export dir> <output root> [--date YYYY-MM-DD] [--artwork <dir>]";
+const USAGE: &str = "usage: mdma_export <mdma-export dir> <output root> [--date YYYY-MM-DD] \
+                     [--artwork <dir>] [--envelopes <dir>]";
 
-/// Parses the arguments after the program name: the two paths, then `--date` and
-/// `--artwork`, each at most once, in either order. The error is the message to print.
+/// Parses the arguments after the program name: the two paths, then `--date`, `--artwork`
+/// and `--envelopes`, each at most once, in any order. The error is the message to print.
 fn parse_args(args: &[String]) -> Result<Args, String> {
     let [dir, root, flags @ ..] = args else {
         return Err(USAGE.into());
     };
     let mut date = None;
     let mut artwork = None;
+    let mut envelopes = None;
     let mut flags = flags.iter();
     while let Some(flag) = flags.next() {
         let value = flags.next().ok_or(USAGE)?;
@@ -511,6 +517,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                     Some(parse_date(value).ok_or("mdma_export: --date must be a YYYY-MM-DD date")?);
             }
             "--artwork" if artwork.is_none() => artwork = Some(PathBuf::from(value)),
+            "--envelopes" if envelopes.is_none() => envelopes = Some(PathBuf::from(value)),
             _ => return Err(USAGE.into()),
         }
     }
@@ -520,6 +527,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         root: root.into(),
         date: date.or_else(default).expect("the default date is valid"),
         artwork,
+        envelopes,
     })
 }
 
@@ -528,6 +536,61 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
 fn artwork_path(dir: &Path, number: usize) -> Option<PathBuf> {
     let path = dir.join(format!("{number}.jpg"));
     path.is_file().then_some(path)
+}
+
+/// The waveform envelope of manifest line `number` (1-based): `<dir>/<number>.waveform.json`,
+/// when that file exists.
+fn envelope_path(dir: &Path, number: usize) -> Option<PathBuf> {
+    let path = dir.join(format!("{number}.waveform.json"));
+    path.is_file().then_some(path)
+}
+
+/// The format an MDMA waveform envelope JSON names.
+const ENVELOPE_FORMAT: &str = "mdma-waveform-envelope";
+
+/// The entries a second of an envelope, as [`Envelope`] takes them.
+const ENVELOPE_PER_SECOND: u64 = 150;
+
+/// The envelope of an MDMA waveform envelope JSON (`"mdma-waveform-envelope"`, 150 entries
+/// a second) for the audio `aiff`: its `peak` and its `low`, `mid` and `high` bands. Other
+/// keys are ignored. Refused when the format, the rate of entries, or the frames or sample
+/// rate of the audio it was made from differ.
+fn parse_envelope(text: &str, aiff: AiffInfo) -> Result<Envelope, String> {
+    let json: Value = serde_json::from_str(text).map_err(|e| format!("not JSON: {e}"))?;
+    if json["format"].as_str() != Some(ENVELOPE_FORMAT) {
+        return Err(format!("its format is not {ENVELOPE_FORMAT:?}"));
+    }
+    if json["per_second"].as_u64() != Some(ENVELOPE_PER_SECOND) {
+        return Err(format!("its per_second is not {ENVELOPE_PER_SECOND}"));
+    }
+    if json["frames"].as_u64() != Some(u64::from(aiff.frames)) {
+        return Err(format!(
+            "its frames are not the AIFF's {}; made from other audio?",
+            aiff.frames
+        ));
+    }
+    if json["sample_rate"].as_u64() != Some(u64::from(aiff.sample_rate)) {
+        return Err(format!(
+            "its sample_rate is not the AIFF's {} Hz",
+            aiff.sample_rate
+        ));
+    }
+    let values = |key: &str| -> Result<Vec<f32>, String> {
+        json[key]
+            .as_array()
+            .ok_or_else(|| format!("it has no {key} array"))?
+            .iter()
+            // f64 to f32 rounds; values outside 0..=1 are left for `Envelope::new`.
+            .map(|v| v.as_f64().map(|v| v as f32))
+            .collect::<Option<_>>()
+            .ok_or_else(|| format!("its {key} holds a value that is no number"))
+    };
+    let bands = Bands {
+        low: values("low")?,
+        mid: values("mid")?,
+        high: values("high")?,
+    };
+    Envelope::new(values("peak")?, Some(bands)).map_err(|e| format!("it is refused: {e}"))
 }
 
 /// An MDMA export, ready to build: the builder with every track and playlist added, and
@@ -543,7 +606,12 @@ struct Prepared {
 
 /// Reads the MDMA export in `dir` and adds its tracks and playlists to a builder. Reads the
 /// AIFF headers and the files' metadata, never their audio.
-fn prepare(dir: &Path, date: ExportDate, artwork: Option<&Path>) -> Result<Prepared, String> {
+fn prepare(
+    dir: &Path,
+    date: ExportDate,
+    artwork: Option<&Path>,
+    envelopes: Option<&Path>,
+) -> Result<Prepared, String> {
     let manifest = fs::read_to_string(dir.join("manifest.tsv"))
         .map_err(|e| format!("cannot read manifest.tsv: {e}"))?;
     let manifest = parse_manifest(&manifest)?;
@@ -577,7 +645,17 @@ fn prepare(dir: &Path, date: ExportDate, artwork: Option<&Path>) -> Result<Prepa
             .map(fs::read)
             .transpose()
             .map_err(|e| fail(format!("cannot read the artwork: {e}")))?;
-        let track = new_track(xml, aiff, size, file_name, &timeline, image).map_err(fail)?;
+        let envelope = envelopes
+            .and_then(|dir| envelope_path(dir, number))
+            .map(|path| {
+                let text = fs::read_to_string(path)
+                    .map_err(|e| format!("cannot read the envelope: {e}"))?;
+                parse_envelope(&text, aiff).map_err(|e| format!("the envelope: {e}"))
+            })
+            .transpose()
+            .map_err(fail)?;
+        let track =
+            new_track(xml, aiff, size, file_name, &timeline, image, envelope).map_err(fail)?;
         let id = builder
             .add_track(track)
             .map_err(|e| fail(format!("the builder refuses it: {e}")))?;
@@ -615,6 +693,7 @@ fn new_track(
     file_name: &str,
     timeline: &Value,
     artwork: Option<Vec<u8>>,
+    envelope: Option<Envelope>,
 ) -> Result<NewTrack, String> {
     if xml.kind != "AIFF File" {
         return Err("only AIFF files are supported".into());
@@ -660,7 +739,7 @@ fn new_track(
         grid: timeline_grid(timeline)?,
         hot_cues: cues.hot,
         memory_cues: cues.memory,
-        waveform: Waveform::Flat,
+        waveform: envelope.map_or(Waveform::Flat, Waveform::Envelope),
         artwork,
         date_added,
         ..NewTrack::default()
@@ -707,13 +786,14 @@ fn run(
     root: &Path,
     date: ExportDate,
     artwork: Option<&Path>,
+    envelopes: Option<&Path>,
 ) -> Result<Summary, String> {
     for top in ["PIONEER", "Contents"] {
         if root.join(top).exists() {
             return Err(format!("the output root already holds {top}/; refusing"));
         }
     }
-    let prepared = prepare(dir, date, artwork)?;
+    let prepared = prepare(dir, date, artwork, envelopes)?;
     let export: Export = prepared
         .builder
         .build()
@@ -752,7 +832,13 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match run(&args.dir, &args.root, args.date, args.artwork.as_deref()) {
+    match run(
+        &args.dir,
+        &args.root,
+        args.date,
+        args.artwork.as_deref(),
+        args.envelopes.as_deref(),
+    ) {
         Ok(summary) => {
             println!("{summary}");
             ExitCode::SUCCESS
@@ -1105,38 +1191,55 @@ mod tests {
     }
 
     #[test]
-    fn the_arguments_take_date_and_artwork_in_either_order() {
+    fn the_arguments_take_date_artwork_and_envelopes_in_any_order() {
         let default = ExportDate::new(2000, 1, 1).unwrap();
         let date = ExportDate::new(2026, 11, 19).unwrap();
-        let args = |dir: &str, root: &str, date, artwork: Option<&str>| Args {
-            dir: dir.into(),
-            root: root.into(),
+        let args = |date, artwork: Option<&str>, envelopes: Option<&str>| Args {
+            dir: "d".into(),
+            root: "r".into(),
             date,
             artwork: artwork.map(PathBuf::from),
+            envelopes: envelopes.map(PathBuf::from),
         };
         assert_eq!(
             parse_args(&strings(&["d", "r"])).unwrap(),
-            args("d", "r", default, None)
+            args(default, None, None)
         );
         assert_eq!(
             parse_args(&strings(&["d", "r", "--date", "2026-11-19"])).unwrap(),
-            args("d", "r", date, None)
+            args(date, None, None)
         );
         assert_eq!(
             parse_args(&strings(&["d", "r", "--artwork", "a"])).unwrap(),
-            args("d", "r", default, Some("a"))
+            args(default, Some("a"), None)
         );
-        let want = args("d", "r", date, Some("a"));
+        assert_eq!(
+            parse_args(&strings(&["d", "r", "--envelopes", "e"])).unwrap(),
+            args(default, None, Some("e"))
+        );
+        let want = args(date, Some("a"), None);
         let both = ["d", "r", "--date", "2026-11-19", "--artwork", "a"];
         assert_eq!(parse_args(&strings(&both)).unwrap(), want);
         let swapped = ["d", "r", "--artwork", "a", "--date", "2026-11-19"];
         assert_eq!(parse_args(&strings(&swapped)).unwrap(), want);
+        let want = args(date, Some("a"), Some("e"));
+        let orders = [
+            ["--date", "2026-11-19", "--artwork", "a", "--envelopes", "e"],
+            ["--envelopes", "e", "--date", "2026-11-19", "--artwork", "a"],
+            ["--artwork", "a", "--envelopes", "e", "--date", "2026-11-19"],
+        ];
+        for flags in orders {
+            let all: Vec<&str> = ["d", "r"].into_iter().chain(flags).collect();
+            assert_eq!(parse_args(&strings(&all)).unwrap(), want, "{flags:?}");
+        }
         // Bad dates, missing values, repeats, unknown flags and missing paths are refused.
         let refused = [
             &["d", "r", "--date", "2026-02-30"][..],
             &["d", "r", "--date"],
             &["d", "r", "--artwork"],
+            &["d", "r", "--envelopes"],
             &["d", "r", "--artwork", "a", "--artwork", "b"],
+            &["d", "r", "--envelopes", "e", "--envelopes", "f"],
             &["d", "r", "--date", "2026-11-19", "--date", "2026-11-19"],
             &["d", "r", "--colour", "x"],
             &["d"],
@@ -1157,6 +1260,115 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
         // Only a file counts, not a directory of that name.
         assert_eq!(found, [None, Some(dir.join("2.jpg")), None]);
+    }
+
+    #[test]
+    fn row_k_takes_the_envelope_k_waveform_json_when_it_exists() {
+        let dir =
+            std::env::temp_dir().join(format!("mdma_export-envelopes-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("2.waveform.json"), b"{}").unwrap();
+        fs::write(dir.join("1.json"), b"{}").unwrap();
+        fs::create_dir_all(dir.join("3.waveform.json")).unwrap();
+        let found = [1, 2, 3].map(|k| envelope_path(&dir, k));
+        fs::remove_dir_all(&dir).unwrap();
+        // Only a file counts, not a directory of that name.
+        assert_eq!(found, [None, Some(dir.join("2.waveform.json")), None]);
+    }
+
+    /// The AIFF header the synthetic envelope JSON was made from: 3 entries' worth.
+    const ENVELOPE_AIFF: AiffInfo = AiffInfo {
+        channels: 2,
+        frames: 882,
+        sample_rate: 44_100,
+        depth: 16,
+    };
+
+    /// MDMA's envelope JSON of 3 entries, with `rms` and keys the parser ignores; `edit`
+    /// rewrites it before it is serialised.
+    fn envelope_json(edit: impl FnOnce(&mut Value)) -> String {
+        let mut json: Value = serde_json::from_str(
+            r#"{"format":"mdma-waveform-envelope","version":1,"source":"x.aiff",
+                "source_sha256":"00","audio_hash":"11","sample_rate":44100,"channels":2,
+                "frames":882,"per_second":150,"crossovers_hz":[200,2000],
+                "peak":[0.0,0.5,1.0],"low":[0.25,0.5,0.75],"mid":[0.1,0.2,0.3],
+                "high":[1.0,0.0,0.125],"rms":[0.0,0.3,0.6]}"#,
+        )
+        .unwrap();
+        edit(&mut json);
+        json.to_string()
+    }
+
+    #[test]
+    fn an_mdma_envelope_json_reads_as_peaks_and_bands() {
+        let envelope = parse_envelope(&envelope_json(|_| {}), ENVELOPE_AIFF).unwrap();
+        let bands = Bands {
+            low: vec![0.25, 0.5, 0.75],
+            mid: vec![0.1, 0.2, 0.3],
+            high: vec![1.0, 0.0, 0.125],
+        };
+        assert_eq!(
+            envelope,
+            Envelope::new(vec![0.0, 0.5, 1.0], Some(bands)).unwrap()
+        );
+    }
+
+    #[test]
+    fn an_envelope_json_of_another_format_or_rate_is_refused() {
+        let wrong_format = envelope_json(|j| j["format"] = "mdma-waveform-peaks".into());
+        let err = parse_envelope(&wrong_format, ENVELOPE_AIFF).unwrap_err();
+        assert!(err.contains("format"), "{err}");
+        let wrong_rate = envelope_json(|j| j["per_second"] = 75.into());
+        let err = parse_envelope(&wrong_rate, ENVELOPE_AIFF).unwrap_err();
+        assert!(err.contains("per_second"), "{err}");
+    }
+
+    #[test]
+    fn an_envelope_json_of_other_audio_is_refused() {
+        let json = envelope_json(|_| {});
+        let longer = AiffInfo {
+            frames: 883,
+            ..ENVELOPE_AIFF
+        };
+        let err = parse_envelope(&json, longer).unwrap_err();
+        assert!(err.contains("frames"), "{err}");
+        let faster = AiffInfo {
+            sample_rate: 48_000,
+            ..ENVELOPE_AIFF
+        };
+        let err = parse_envelope(&json, faster).unwrap_err();
+        assert!(err.contains("sample_rate"), "{err}");
+    }
+
+    #[test]
+    fn an_envelope_json_without_bands_or_with_bad_values_is_refused() {
+        let no_low = envelope_json(|j| {
+            j.as_object_mut().unwrap().remove("low");
+        });
+        let err = parse_envelope(&no_low, ENVELOPE_AIFF).unwrap_err();
+        assert!(err.contains("low"), "{err}");
+        let text = envelope_json(|j| j["peak"][1] = "loud".into());
+        assert!(parse_envelope(&text, ENVELOPE_AIFF).is_err());
+        let loud = envelope_json(|j| j["peak"][1] = 1.5.into());
+        assert!(parse_envelope(&loud, ENVELOPE_AIFF).is_err());
+        assert!(parse_envelope("not json", ENVELOPE_AIFF).is_err());
+    }
+
+    #[test]
+    fn a_track_with_an_envelope_gets_it_as_its_waveform() {
+        let library = parse_xml(XML).unwrap();
+        let envelope = parse_envelope(&envelope_json(|_| {}), ENVELOPE_AIFF).unwrap();
+        let track = new_track(
+            &library.tracks[0],
+            ENVELOPE_AIFF,
+            1,
+            "a.aiff",
+            &sample_timeline(),
+            None,
+            Some(envelope.clone()),
+        )
+        .unwrap();
+        assert_eq!(track.waveform, Waveform::Envelope(envelope));
     }
 
     fn sample_timeline() -> Value {
@@ -1182,6 +1394,7 @@ mod tests {
             100,
             "T % 1.aiff",
             &sample_timeline(),
+            None,
             None,
         )
         .unwrap();
@@ -1221,6 +1434,7 @@ mod tests {
             "Twö.aiff",
             &sample_timeline(),
             None,
+            None,
         )
         .unwrap();
         assert_eq!((two.key.as_str(), two.year, two.date_added), ("", 0, None));
@@ -1243,6 +1457,7 @@ mod tests {
             "a.aiff",
             &sample_timeline(),
             Some(image.clone()),
+            None,
         )
         .unwrap();
         assert_eq!(track.artwork, Some(image));
@@ -1262,7 +1477,7 @@ mod tests {
             kind: "MP3 File".into(),
             ..library.tracks[0].clone()
         };
-        assert!(new_track(&mp3, aiff, 1, "a.aiff", &timeline, None).is_err());
+        assert!(new_track(&mp3, aiff, 1, "a.aiff", &timeline, None, None).is_err());
         let big = new_track(
             &library.tracks[0],
             aiff,
@@ -1270,18 +1485,19 @@ mod tests {
             "a.aiff",
             &timeline,
             None,
+            None,
         );
         assert!(big.is_err(), "a file over 4 GiB");
         let rated = XmlTrack {
             rating: 50,
             ..library.tracks[0].clone()
         };
-        assert!(new_track(&rated, aiff, 1, "a.aiff", &timeline, None).is_err());
+        assert!(new_track(&rated, aiff, 1, "a.aiff", &timeline, None, None).is_err());
         let coloured = XmlTrack {
             colour: "0xFF0000".into(),
             ..library.tracks[0].clone()
         };
-        assert!(new_track(&coloured, aiff, 1, "a.aiff", &timeline, None).is_err());
+        assert!(new_track(&coloured, aiff, 1, "a.aiff", &timeline, None, None).is_err());
     }
 
     #[test]
@@ -1291,7 +1507,7 @@ mod tests {
             return;
         }
         let date = ExportDate::new(2000, 1, 1).unwrap();
-        let err = run(Path::new("/nonexistent"), &root, date, None).unwrap_err();
+        let err = run(Path::new("/nonexistent"), &root, date, None, None).unwrap_err();
         assert!(err.contains("already holds PIONEER/"), "{err}");
     }
 
@@ -1630,7 +1846,7 @@ mod tests {
                 return;
             };
             let date = ExportDate::new(2026, 11, 19).unwrap();
-            let prepared = prepare(&dir, date, None).expect("prepares");
+            let prepared = prepare(&dir, date, None, None).expect("prepares");
             let export = prepared.builder.build().expect("the export builds");
             let ours = load(export.file(&export_pdb_path()).expect("export.pdb"));
             let manifest =
@@ -1862,6 +2078,70 @@ mod tests {
                 "tracks whose beats differ from rekordbox's by more than 1 ms or whose bar \
                  positions differ: {grids_differ:?}"
             );
+        }
+
+        /// Builds the MDMA export with `--envelopes`, from a directory that holds each
+        /// manifest track's envelope of `local-fixtures/mdma-export/envelopes` as
+        /// `<k>.waveform.json`, matched by its `frames` to the track's AIFF. Every track's
+        /// PWV3 is then the envelope's, not the flat placeholder.
+        #[test]
+        fn the_mdma_export_with_envelopes_has_waveforms_that_are_not_flat() {
+            let (Some(dir), Some(source)) = (
+                common::local_fixture("mdma-export"),
+                common::local_fixture("mdma-export/envelopes"),
+            ) else {
+                return;
+            };
+            let manifest =
+                parse_manifest(&fs::read_to_string(dir.join("manifest.tsv")).unwrap()).unwrap();
+            let mut by_frames = HashMap::new();
+            for entry in fs::read_dir(&source).unwrap() {
+                let path = entry.unwrap().path();
+                if !path.to_string_lossy().ends_with(".waveform.json") {
+                    continue;
+                }
+                let json: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap())
+                    .expect("an envelope JSON");
+                by_frames.insert(json["frames"].as_u64().expect("frames"), path);
+            }
+            let envelopes =
+                std::env::temp_dir().join(format!("mdma_export-local-{}", std::process::id()));
+            fs::create_dir_all(&envelopes).unwrap();
+            let mut missing = Vec::new();
+            for (index, line) in manifest.iter().enumerate() {
+                let number = index + 1;
+                let aiff = read_aiff(&mut File::open(dir.join(&line.audio)).unwrap()).unwrap();
+                match by_frames.get(&u64::from(aiff.frames)) {
+                    Some(path) => {
+                        let target = envelopes.join(format!("{number}.waveform.json"));
+                        fs::copy(path, target).unwrap();
+                    }
+                    None => missing.push(number),
+                }
+            }
+            let date = ExportDate::new(2026, 11, 19).unwrap();
+            let prepared = prepare(&dir, date, None, Some(&envelopes));
+            fs::remove_dir_all(&envelopes).unwrap();
+            assert!(
+                missing.is_empty(),
+                "tracks without an envelope: {missing:?}"
+            );
+            let prepared = prepared.expect("prepares");
+            let export = prepared.builder.build().expect("the export builds");
+            let ours = load(export.file(&export_pdb_path()).expect("export.pdb"));
+            assert_eq!(ours.tracks().len(), manifest.len(), "tracks");
+            let mut flat = Vec::new();
+            for t in ours.tracks() {
+                let dat_path = t.analysis_path().strip_suffix(".DAT").expect(".DAT");
+                let ext_path = StickPath::parse(&format!("{dat_path}.EXT")).unwrap();
+                let ext = AnlzFile::from_bytes(export.file(&ext_path).expect(".EXT")).unwrap();
+                let detail = ext.waveform_detail().expect("PWV3");
+                let placeholder = WaveformDetail::flat(0, detail.data().len());
+                if detail.data() == placeholder.data() {
+                    flat.push(t.id().get());
+                }
+            }
+            assert!(flat.is_empty(), "tracks whose PWV3 is flat: {flat:?}");
         }
     }
 }
