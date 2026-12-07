@@ -21,7 +21,6 @@ use super::FourCc;
 use super::defaults;
 use super::tag::{Frame, write_frame};
 use crate::bytes::Writer;
-use crate::encoding::Millis;
 use crate::error::{DecodeContext, DecodeError, DecodeErrorKind, EncodeError};
 
 /// Documented `len_header` of a `PWAV` or `PWV2` tag.
@@ -376,27 +375,33 @@ impl WaveformDetail {
         }
     }
 
-    /// The number of columns rekordbox writes for audio `duration` long: 150 a second,
-    /// rounded up, `ceil(ms · 3 / 20)` (ADR-020).
-    ///
-    /// rekordbox counts from the exact length, `ceil(frames · 150 / rate)`; from the length
-    /// in whole milliseconds this is the same except when the exact length lies just past a
-    /// multiple of 20 ms, where it gives one column fewer. It matched all 6 tracks of the
+    /// The number of columns rekordbox writes for audio `frames` sample frames long at
+    /// `sample_rate` Hz: 150 a second of the exact length, rounded up,
+    /// `ceil(frames · 150 / sample_rate)` (ADR-020). It matched all 6 tracks of the
     /// rekordbox-hw1 fixture.
-    pub fn entries_for(duration: Millis) -> usize {
-        let entries = (u64::from(duration.get()) * DETAIL_PER_SECOND).div_ceil(1000);
-        usize::try_from(entries).expect("at most 644,245,095 entries")
+    ///
+    /// The length in whole milliseconds is not enough: `ceil(ms · 3 / 20)` is one column
+    /// short when the exact length lies just past a multiple of 20 ms.
+    ///
+    /// `None` when `sample_rate` is 0 or the count doesn't fit a `usize`.
+    pub fn entries_for(frames: u64, sample_rate: u32) -> Option<usize> {
+        if sample_rate == 0 {
+            return None;
+        }
+        let entries =
+            (u128::from(frames) * u128::from(DETAIL_PER_SECOND)).div_ceil(u128::from(sample_rate));
+        usize::try_from(entries).ok()
     }
 
-    /// A placeholder for callers without waveform data:
-    /// [`entries_for(duration)`](Self::entries_for) columns, all of `height` (capped at 31)
-    /// and of whiteness 7.
+    /// A placeholder for callers without waveform data: `entries` columns, all of `height`
+    /// (capped at 31) and of whiteness 7. rekordbox's count for a length is
+    /// [`entries_for`](Self::entries_for).
     ///
     /// rekordbox writes a silent track's detail at height 0: every column `0xe0`. The
     /// whiteness is rekordbox's; the caller chooses the height.
-    pub fn flat(height: u8, duration: Millis) -> Self {
+    pub fn flat(height: u8, entries: usize) -> Self {
         let column = (defaults::PWV3_FLAT_WHITENESS << 5) | height.min(MAX_HEIGHT);
-        Self::new(vec![column; Self::entries_for(duration)])
+        Self::new(vec![column; entries])
     }
 
     /// Replaces `unknown1` (offset 0x14).
@@ -710,33 +715,38 @@ mod tests {
         );
     }
 
-    /// rekordbox's PWV3 length: ceil(ms · 150 / 1000), measured on the 6 tracks of
-    /// rekordbox-hw1 against their exact lengths (the first two values are two of them).
+    /// rekordbox's PWV3 length: ceil(frames · 150 / rate), measured on the 6 tracks of
+    /// rekordbox-hw1 against their exact lengths (the first two values are two of them:
+    /// 393,375 ms and 456,000 ms at 44.1 kHz).
     #[test]
-    fn detail_entries_are_150_a_second_rounded_up() {
-        let entries = |ms| WaveformDetail::entries_for(Millis::new(ms));
-        assert_eq!(entries(393_375), 59_007);
-        assert_eq!(entries(456_000), 68_400);
-        assert_eq!(entries(0), 0);
-        assert_eq!(entries(1), 1);
-        assert_eq!(entries(20), 3);
-        assert_eq!(entries(21), 4);
-        assert_eq!(entries(u32::MAX), 644_245_095);
+    fn detail_entries_are_150_a_second_of_the_frames_rounded_up() {
+        let entries = |frames, rate| WaveformDetail::entries_for(frames, rate);
+        assert_eq!(entries(17_347_837, 44_100), Some(59_007));
+        assert_eq!(entries(20_109_600, 44_100), Some(68_400));
+        assert_eq!(entries(0, 44_100), Some(0));
+        assert_eq!(entries(1, 44_100), Some(1));
+        assert_eq!(entries(294, 44_100), Some(1));
+        assert_eq!(entries(295, 44_100), Some(2));
+        assert_eq!(entries(320, 48_000), Some(1));
+        assert_eq!(entries(321, 48_000), Some(2));
+        // Issue #2: 133.9 ms, 21 entries, where `ceil(133 · 3 / 20)` would be 20.
+        assert_eq!(entries(5_905, 44_100), Some(21));
+        // No overflow: computed in u128.
+        // u64::MAX is (2³² − 1)(2³² + 1).
+        assert_eq!(entries(u64::MAX, u32::MAX), Some(644_245_094_550));
+        assert_eq!(entries(u64::MAX, u32::MAX - 1), Some(644_245_094_701));
+        assert_eq!(entries(1, 0), None);
     }
 
     #[test]
     fn flat_detail_is_rekordbox_silence_at_the_callers_height() {
-        let flat = WaveformDetail::flat(0, Millis::new(1_000));
+        let flat = WaveformDetail::flat(0, 150);
         assert_eq!(flat.data(), [0xe0; 150]);
         assert_eq!(flat.unknown1(), defaults::PWV3_UNKNOWN1);
-        let low = WaveformDetail::flat(2, Millis::new(7));
+        let low = WaveformDetail::flat(2, 2);
         assert_eq!(low.data(), [0xe2; 2]);
-        assert!(
-            WaveformDetail::flat(200, Millis::new(10))
-                .heights()
-                .all(|h| h == 31)
-        );
-        assert!(WaveformDetail::flat(5, Millis::new(0)).data().is_empty());
+        assert!(WaveformDetail::flat(200, 2).heights().all(|h| h == 31));
+        assert!(WaveformDetail::flat(5, 0).data().is_empty());
     }
 
     #[test]

@@ -15,8 +15,7 @@ mod common;
 
 use std::collections::BTreeMap;
 
-use cdj_media::anlz::{AnlzFile, CueSpan, FourCc, HotCueSlot, Tag};
-use cdj_media::encoding::Millis;
+use cdj_media::anlz::{AnlzFile, CueSpan, FourCc, HotCueSlot, Tag, WaveformDetail};
 use cdj_media::export::{AudioFormat, ExportBuilder, ExportDate, Grid, NewTrack, Waveform};
 use cdj_media::layout::{StickPath, export_pdb_path};
 use cdj_media::pdb::model::Track;
@@ -37,6 +36,31 @@ fn date(text: Option<&str>) -> Option<ExportDate> {
     let mut next = || parts.next()?.parse::<u16>().ok();
     let (year, month, day) = (next()?, next()?, next()?);
     ExportDate::new(year, u8::try_from(month).ok()?, u8::try_from(day).ok()?)
+}
+
+/// A frame count for track `t` consistent with both what rekordbox wrote: its `.EXT`'s PWV3
+/// count and its row's seconds. The fixture holds no audio, so the exact count is unknown.
+///
+/// `count · rate / 150`, rounded down, is the longest length of `count` PWV3 entries. For a
+/// whole-second track that is the whole seconds, a second more than rekordbox's row holds
+/// (format notes: tracks 3 and 4, 456 and 288 s, have rows of 455 and 287), so the count is
+/// capped one frame short of the second after the row's. Both are asserted.
+fn frames(t: &Track, ext: &AnlzFile) -> u64 {
+    let rate = u64::from(t.sample_rate());
+    let count = ext.waveform_detail().expect("PWV3").data().len();
+    let longest = u64::try_from(count).expect("a count") * rate / 150;
+    let frames = longest.min((u64::from(t.duration()) + 1) * rate - 1);
+    assert_eq!(
+        WaveformDetail::entries_for(frames, t.sample_rate()),
+        Some(count),
+        "the frames give rekordbox's PWV3 count"
+    );
+    assert_eq!(
+        frames * 1000 / rate / 1000,
+        u64::from(t.duration()),
+        "the frames give the row's seconds"
+    );
+    frames
 }
 
 /// The track's values as the builder takes them, with its `.DAT`'s analysis and its `.EXT`'s
@@ -85,7 +109,7 @@ fn new_track(db: &Database, t: &Track, dat: &AnlzFile, ext: &AnlzFile) -> NewTra
         file_name: t.filename().to_owned(),
         format,
         file_size: t.file_size(),
-        duration: Millis::new(u32::from(t.duration()) * 1000),
+        frames: frames(t, ext),
         sample_rate: t.sample_rate(),
         sample_depth: t.sample_depth(),
         bitrate: t.bitrate(),
@@ -183,8 +207,8 @@ fn table_differences(rebuilt: &Database, fixture: &Database) -> Vec<&'static str
 ///   header included (ADR-020);
 /// - the rebuilt `export.pdb` loads to a `Database` equal to the fixture's, analysis paths
 ///   (slot 14) included: they are hashed as rekordbox hashes them (ADR-019). The duration,
-///   the one documented difference left, can't differ: each track is given its row's whole
-///   seconds.
+///   the one documented difference left, can't differ: each track is given frames of its
+///   row's whole seconds (see [`frames`]).
 #[test]
 fn export_builder_rebuilds_the_fresh_export() {
     let Some(root) = common::local_fixture(ROOT) else {

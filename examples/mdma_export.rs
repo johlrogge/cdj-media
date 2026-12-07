@@ -62,7 +62,9 @@ struct AiffInfo {
 }
 
 impl AiffInfo {
-    /// The exact length, `frames · 1000 / rate`, rounded down to whole milliseconds.
+    /// The exact length, `frames · 1000 / rate`, rounded down to whole milliseconds. The
+    /// builder takes the frames; only the comparisons with rekordbox use this.
+    #[cfg(test)]
     fn duration_ms(self) -> u32 {
         let ms = u64::from(self.frames) * 1000 / u64::from(self.sample_rate.max(1));
         u32::try_from(ms).unwrap_or(u32::MAX)
@@ -650,7 +652,7 @@ fn new_track(
         file_name: file_name.to_owned(),
         format: AudioFormat::Aiff,
         file_size,
-        duration: Millis::new(aiff.duration_ms()),
+        frames: u64::from(aiff.frames),
         sample_rate: aiff.sample_rate,
         sample_depth: aiff.depth,
         // rekordbox's formula, not the XML's BitRate (see docs/format-notes.md).
@@ -1197,7 +1199,7 @@ mod tests {
             file_name: "T % 1.aiff".into(),
             format: AudioFormat::Aiff,
             file_size: 100,
-            duration: Millis::new(10_000),
+            frames: 441_000,
             sample_rate: 44_100,
             sample_depth: 24,
             // From the COMM chunk, not the XML's 1406.
@@ -1595,9 +1597,9 @@ mod tests {
                 let (frames, rate) = (u64::from(aiff.frames), u64::from(aiff.sample_rate));
                 let ms = u64::from(aiff.duration_ms());
                 matched += 1;
-                from_frames += usize::from((frames * 150).div_ceil(rate) == count);
-                let entries = WaveformDetail::entries_for(Millis::new(aiff.duration_ms()));
-                from_ms += usize::from(entries as u64 == count);
+                let entries = WaveformDetail::entries_for(frames, aiff.sample_rate);
+                from_frames += usize::from(entries.map(|e| e as u64) == Some(count));
+                from_ms += usize::from((ms * 150).div_ceil(1000) == count);
                 rows.push(format!(
                     "track {}: PWV3 {count}; frames {frames} at {rate} Hz, {ms} ms, row {} s; \
                      frames·150/rate floor {} ceil {}; ms·150/1000 floor {} ceil {} round {}",
@@ -1611,8 +1613,9 @@ mod tests {
                 ));
             }
             let report = rows.join("\n");
-            // rekordbox's PWV3 has ceil(frames · 150 / rate) entries, which is
-            // `WaveformDetail::entries_for` of the length in whole ms, on all 6 tracks. Tracks 3 and 4
+            // rekordbox's PWV3 has `WaveformDetail::entries_for` the frames,
+            // ceil(frames · 150 / rate), entries on all 6 tracks; ceil(ms · 150 / 1000) of the
+            // length in whole ms happens to agree on all 6 (issue #2). Tracks 3 and 4
             // are exactly 456 and 288 s long, and so are rekordbox's PWV3s: the same length,
             // though their rows hold 455 and 287 s.
             assert_eq!((matched, from_frames, from_ms), (6, 6, 6), "{report}");
