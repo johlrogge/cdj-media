@@ -17,3 +17,13 @@
 //! <https://djl-analysis.deepsymmetry.org/rekordbox-export-analysis/>.
 //! rekordcrate (MIT) may be used as a dev-dependency to cross-check output.
 //! Code from GPL projects such as rbox is not copied.
+
+pub mod anlz;
+mod bytes;
+pub mod encoding;
+mod error;
+pub mod export;
+pub mod layout;
+pub mod pdb;
+
+pub use error::{DecodeError, DecodeErrorKind, EncodeError, Error};

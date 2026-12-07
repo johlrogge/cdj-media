@@ -1,9 +1,26 @@
 [package]
 name = "cdj-media"
-version = "0.0.0"
-edition = "2021"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
 license = "MIT"
 repository = "https://github.com/johlrogge/cdj-media"
 description = "Read and write Pioneer CDJ/rekordbox USB exports (export.pdb, ANLZ) without rekordbox"
 
 [dependencies]
+thiserror = "2"
+
+[dev-dependencies]
+proptest = "1"
+# For examples/mdma_export.rs: MDMA's rekordbox.xml and timeline JSON.
+roxmltree = "0.20"
+serde_json = "1"
+
+# Run the examples' unit tests with `cargo test`.
+[[example]]
+name = "rewrite_pdb"
+test = true
+
+[[example]]
+name = "mdma_export"
+test = true
