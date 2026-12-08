@@ -40,48 +40,48 @@ struct Set {
 const SETS: [Set; 4] = [
     Set {
         name: "hw1",
-        envelopes: "mdma-export/envelopes",
+        envelopes: "monosum/hw1",
         anlz: "rekordbox-hw1/PIONEER/USBANLZ",
-        pairs: 5,
-        mae_bounds: [1.55, 0.57, 1.68, 1.26, 1.16, 3.07, 1.64],
+        pairs: 6,
+        mae_bounds: [0.33, 0.48, 1.80, 1.26, 1.33, 2.24, 1.38],
     },
     Set {
         name: "ronas",
-        envelopes: "ronas-envelopes",
+        envelopes: "monosum/ronas-set",
         anlz: "rekordbox-ronas/PIONEER/USBANLZ",
         pairs: 4,
-        mae_bounds: [1.34, 0.61, 3.16, 1.43, 1.81, 3.55, 1.98],
+        mae_bounds: [0.27, 0.47, 3.13, 1.44, 1.70, 3.08, 1.96],
     },
     Set {
         name: "calib",
-        envelopes: "calib-envelopes",
-        anlz: "rekordbox-calib/PIONEER/USBANLZ",
-        pairs: 15,
-        mae_bounds: [1.68, 0.63, 2.24, 1.11, 1.69, 3.41, 2.25],
+        envelopes: "monosum/cdj-media-calib",
+        anlz: "rekordbox-calib16-dedup/PIONEER/USBANLZ",
+        pairs: 16,
+        mae_bounds: [0.27, 0.48, 2.22, 1.11, 1.62, 2.93, 2.20],
     },
     Set {
         name: "november-vibe",
-        envelopes: "november-vibe-envelopes",
+        envelopes: "monosum/november-vibe",
         anlz: "real-stick/PIONEER/USBANLZ",
-        pairs: 61,
-        mae_bounds: [1.90, 0.60, 1.79, 0.99, 1.11, 3.41, 1.68],
+        pairs: 66,
+        mae_bounds: [0.39, 0.48, 1.72, 0.98, 1.10, 2.38, 1.33],
     },
 ];
 
 /// Bounds over all sets' tracks, `(largest MAE, smallest exact %, smallest within ±1 %)` for
 /// each of [`QUANTITIES`], just past the achieved values; asserted when every set is present.
 const OVERALL_BOUNDS: [(f64, f64, f64); 7] = [
-    (1.82, 29.5, 55.1),
-    (0.60, 51.3, 90.5),
-    (1.93, 23.8, 54.0),
-    (1.05, 44.0, 66.7),
-    (1.25, 34.7, 71.4),
-    (3.40, 14.0, 30.7),
-    (1.80, 19.8, 53.8),
+    (0.36, 67.3, 97.3),
+    (0.48, 59.6, 94.0),
+    (1.87, 25.2, 56.6),
+    (1.04, 43.9, 67.2),
+    (1.23, 33.2, 70.8),
+    (2.50, 18.0, 41.7),
+    (1.51, 32.1, 62.2),
 ];
 
-/// The smallest correlation between rekordbox's PWV3 heights and `28 · peak^2.5` for an
-/// envelope to pair with a rekordbox analysis.
+/// The smallest correlation between rekordbox's PWV3 heights and `min(33 · peak^2.1, 31)`
+/// for an envelope to pair with a rekordbox analysis.
 const MIN_CORRELATION: f64 = 0.9;
 
 /// The most entries of a track that [`correlation`] looks at.
@@ -133,7 +133,9 @@ fn values(json: &serde_json::Value, key: &str) -> Vec<f32> {
         .collect()
 }
 
-/// Every MDMA envelope under `dir`, with its bands, sorted by file name.
+/// Every MDMA envelope under `dir`, with its bands, sorted by file name. Each must be of the
+/// mono sum (`"mix": "mono-sum"`), as the mapping is calibrated on it; MDMA's older
+/// envelopes, of the louder channel, say `"loudest-channel"`.
 fn envelopes(dir: &Path) -> Vec<MdmaEnvelope> {
     let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
         .expect("read envelopes")
@@ -147,6 +149,7 @@ fn envelopes(dir: &Path) -> Vec<MdmaEnvelope> {
             let json: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(path).expect("read")).expect("json");
             assert_eq!(json["per_second"], 150, "per_second");
+            assert_eq!(json["mix"], "mono-sum", "mix");
             let bands = Bands {
                 low: values(&json, "low"),
                 mid: values(&json, "mid"),
@@ -161,16 +164,16 @@ fn envelopes(dir: &Path) -> Vec<MdmaEnvelope> {
         .collect()
 }
 
-/// Pearson correlation between rekordbox's PWV3 `heights` and `28 · peak^2.5`, over their
-/// common length, sampling at most about [`CORRELATION_SAMPLES`] entries. NaN when either
-/// is constant or empty.
+/// Pearson correlation between rekordbox's PWV3 `heights` and `min(33 · peak^2.1, 31)`, over
+/// their common length, sampling at most about [`CORRELATION_SAMPLES`] entries. NaN when
+/// either is constant or empty.
 fn correlation(heights: &[u8], peak: &[f32]) -> f64 {
     let n = heights.len().min(peak.len());
     let step = (n / CORRELATION_SAMPLES).max(1);
     let (xs, ys): (Vec<f64>, Vec<f64>) = (0..n)
         .step_by(step)
         .map(|i| {
-            let y = 28.0 * f64::from(peak[i]).powf(2.5);
+            let y = (33.0 * f64::from(peak[i]).powf(2.1)).min(31.0);
             (f64::from(heights[i]), y)
         })
         .unzip();
@@ -273,59 +276,115 @@ impl Metrics {
     }
 }
 
-/// The provisional mapping this calibration replaced, for comparison: linear heights of each
-/// entry's or window's largest peak, and whiteness `round(7 · high / (low + mid + high))`.
+/// The 0.1.2 mapping, calibrated on envelopes of the louder channel, for comparison: what the
+/// mono-sum envelopes map to without the 0.2.0 recalibration. PWV3 height
+/// `round(28 · peak^2.5)` and whiteness `round(12.5 · share - 4.5)`; PWAV height
+/// `round(1.35 · dB + 29.5)` of the low band or `round(2.15 · dB + 27)` of the peaks; PWV2
+/// height `round(0.5 · dB + 17.5)` of the low band or `round(0.55 · dB + 15.5)` of the
+/// peaks; the PWAV whiteness steps as now.
 mod old {
+    use std::ops::Range;
+
     use super::Envelope;
 
-    fn height(peak: f32, max: u8) -> u8 {
-        (peak * f32::from(max)).round() as u8
+    /// `round(x)` within `floor..=max`.
+    fn clamped(x: f32, floor: u8, max: u8) -> u8 {
+        x.round().clamp(f32::from(floor), f32::from(max)) as u8
     }
 
-    fn whiteness(low: f32, mid: f32, high: f32) -> u8 {
-        let sum = low + mid + high;
-        if sum > 0.0 { height(high / sum, 7) } else { 5 }
+    /// `round(per_db · dB(rms) + offset)` within `floor..=max`; the floor when `rms` is 0.
+    fn curve(rms: f32, (per_db, offset): (f32, f32), floor: u8, max: u8) -> u8 {
+        if rms <= 0.0 {
+            return floor;
+        }
+        clamped(per_db * 20.0 * rms.log10() + offset, floor, max)
     }
 
-    fn windows(n: usize, count: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
+    fn rms(values: &[f32]) -> f32 {
+        (values.iter().map(|v| v * v).sum::<f32>() / values.len() as f32).sqrt()
+    }
+
+    // The paired tracks are all longer than 400 entries, so no window is empty.
+    fn windows(n: usize, count: usize) -> impl Iterator<Item = Range<usize>> {
         (0..count).map(move |j| j * n / count..(j + 1) * n / count)
     }
 
-    fn max_peak(envelope: &Envelope, window: std::ops::Range<usize>) -> f32 {
-        envelope.peak()[window].iter().copied().fold(0.0, f32::max)
-    }
-
-    fn window_whiteness(envelope: &Envelope, window: std::ops::Range<usize>) -> u8 {
+    /// The summed low, mid and high band peaks of `window`.
+    fn sums(envelope: &Envelope, window: Range<usize>) -> (f32, f32, f32) {
         let bands = envelope.bands().expect("bands");
         let sum = |band: &[f32]| band[window.clone()].iter().sum::<f32>();
-        whiteness(sum(&bands.low), sum(&bands.mid), sum(&bands.high))
+        (sum(&bands.low), sum(&bands.mid), sum(&bands.high))
+    }
+
+    /// Heights over `count` windows of the low band's rms on `banded_curve` with bands, or
+    /// the peaks' rms on `peak_curve` when not `banded`.
+    fn heights(
+        envelope: &Envelope,
+        count: usize,
+        banded: bool,
+        (banded_curve, peak_curve): ((f32, f32), (f32, f32)),
+        (floor, max): (u8, u8),
+    ) -> Vec<u8> {
+        windows(envelope.peak().len(), count)
+            .map(|w| {
+                if banded {
+                    let low = &envelope.bands().expect("bands").low;
+                    curve(rms(&low[w]), banded_curve, floor, max)
+                } else {
+                    curve(rms(&envelope.peak()[w]), peak_curve, floor, max)
+                }
+            })
+            .collect()
     }
 
     pub fn detail_heights(envelope: &Envelope) -> Vec<u8> {
-        envelope.peak().iter().map(|&p| height(p, 31)).collect()
+        let height = |p: f32| clamped(28.0 * p.powf(2.5), 0, 31);
+        envelope.peak().iter().map(|&p| height(p)).collect()
     }
 
     pub fn detail_whitenesses(envelope: &Envelope) -> Vec<u8> {
         (0..envelope.peak().len())
-            .map(|i| window_whiteness(envelope, i..i + 1))
+            .map(|i| {
+                let (low, mid, high) = sums(envelope, i..i + 1);
+                let sum = low + mid + high;
+                if sum > 0.0 {
+                    clamped(12.5 * (mid + high) / sum - 4.5, 0, 7)
+                } else {
+                    7
+                }
+            })
             .collect()
     }
 
-    // The paired tracks are all longer than 400 entries, so no window is empty.
-    pub fn preview_heights(envelope: &Envelope, count: usize, max: u8) -> Vec<u8> {
-        windows(envelope.peak().len(), count)
-            .map(|w| height(max_peak(envelope, w), max))
-            .collect()
+    pub fn preview_heights(envelope: &Envelope, banded: bool) -> Vec<u8> {
+        heights(envelope, 400, banded, ((1.35, 29.5), (2.15, 27.0)), (2, 31))
+    }
+
+    pub fn tiny_heights(envelope: &Envelope, banded: bool) -> Vec<u8> {
+        heights(envelope, 100, banded, ((0.5, 17.5), (0.55, 15.5)), (1, 15))
     }
 
     pub fn preview_whitenesses(envelope: &Envelope) -> Vec<u8> {
+        let heights = preview_heights(envelope, true);
         windows(envelope.peak().len(), 400)
-            .map(|w| window_whiteness(envelope, w))
+            .zip(heights)
+            .map(|(w, height)| {
+                let (low, mid, high) = sums(envelope, w);
+                let total = low + mid + high;
+                match height {
+                    ..5 => 5,
+                    5..11 => 4,
+                    _ if total <= 0.0 => 5,
+                    _ if high / total < 0.08 => 0,
+                    _ if high / total < 0.17 => 2,
+                    _ => 3,
+                }
+            })
             .collect()
     }
 }
 
-/// The old and the library's metrics of each of [`QUANTITIES`]: `[old, new]` per quantity.
+/// The 0.1.2 and the library's metrics of each of [`QUANTITIES`]: `[old, new]` per quantity.
 /// PWV3 is compared over the shorter of the two lengths, which differ by at most 1.
 fn metrics(pairs: &[Pair]) -> [[Metrics; 2]; 7] {
     let mut m = [[Metrics::default(); 2]; 7];
@@ -343,16 +402,15 @@ fn metrics(pairs: &[Pair]) -> [[Metrics; 2]; 7] {
         m[0][1].add(detail.heights(), rb.0.heights());
         m[1][0].add(old::detail_whitenesses(e).into_iter(), rb.0.whitenesses());
         m[1][1].add(detail.whitenesses(), rb.0.whitenesses());
-        m[2][0].add(old::preview_heights(e, 400, 31).into_iter(), rb.1.heights());
+        m[2][0].add(old::preview_heights(e, true).into_iter(), rb.1.heights());
         m[2][1].add(preview.heights(), rb.1.heights());
         m[3][0].add(old::preview_whitenesses(e).into_iter(), rb.1.whitenesses());
         m[3][1].add(preview.whitenesses(), rb.1.whitenesses());
-        m[4][0].add(old::preview_heights(e, 100, 15).into_iter(), rb.2.heights());
+        m[4][0].add(old::tiny_heights(e, true).into_iter(), rb.2.heights());
         m[4][1].add(tiny.heights(), rb.2.heights());
-        // Without bands, the old mapping was the same.
-        m[5][0].add(old::preview_heights(e, 400, 31).into_iter(), rb.1.heights());
+        m[5][0].add(old::preview_heights(e, false).into_iter(), rb.1.heights());
         m[5][1].add(flat_preview.heights(), rb.1.heights());
-        m[6][0].add(old::preview_heights(e, 100, 15).into_iter(), rb.2.heights());
+        m[6][0].add(old::tiny_heights(e, false).into_iter(), rb.2.heights());
         m[6][1].add(flat_tiny.heights(), rb.2.heights());
     }
     m
@@ -360,7 +418,7 @@ fn metrics(pairs: &[Pair]) -> [[Metrics; 2]; 7] {
 
 /// Prints `metrics` of `tracks` tracks under `label`: counts and metrics only.
 fn report(label: &str, tracks: usize, metrics: &[[Metrics; 2]; 7]) {
-    eprintln!("{label}: {tracks} tracks; mapped against rekordbox, old -> calibrated:");
+    eprintln!("{label}: {tracks} tracks; mapped against rekordbox, 0.1.2 -> calibrated:");
     for (name, [old, new]) in QUANTITIES.iter().zip(metrics) {
         eprintln!(
             "  {name:17} n {:7}  MAE {:.3} -> {:.3}  exact {:5.1}% -> {:5.1}%  within ±1 {:5.1}% -> {:5.1}%",
@@ -423,7 +481,8 @@ fn mapped_waveforms_match_rekordboxs() {
         for ((name, [old, new]), (mae, exact, within)) in
             QUANTITIES.iter().zip(&overall).zip(OVERALL_BOUNDS)
         {
-            let ok = new.mae() < old.mae()
+            // Not worse than 0.1.2; equal where 0.2.0 kept a constant (the PWV2 low curve).
+            let ok = new.mae() <= old.mae()
                 && new.mae() <= mae
                 && new.exact_pct() >= exact
                 && new.within_one_pct() >= within;

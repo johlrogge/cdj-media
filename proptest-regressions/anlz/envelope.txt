@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc f78f36c6eea5dbf9d7bdbe280c2e70be551b213dd8895e8f93e17abc205474bf # shrinks to envelope = Envelope { peak: [0.6724344], bands: None }

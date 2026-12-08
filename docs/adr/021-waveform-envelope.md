@@ -2,8 +2,8 @@
 
 ## Status
 
-Accepted. The value mapping is calibrated on 6 tracks (see Mapping). Amends ADR-018 and
-ADR-020, which deferred the envelope.
+Accepted. The value mapping is calibrated on 6 tracks, rechecked on 85 (0.1.2) and refitted
+on 92 mono-sum envelopes (0.2.0). Amends ADR-018 and ADR-020, which deferred the envelope.
 
 ## Context
 
@@ -14,7 +14,9 @@ envelope as input and waits for MDMA to provide it.
 
 What we asked MDMA to serve (2026-11-20):
 - 150 entries per second over the whole track;
-- per entry, a linear 0..1 full-band `peak` and optional `low`/`mid`/`high` band peaks;
+- per entry, a linear 0..1 full-band `peak` and optional `low`/`mid`/`high` band peaks,
+  all of the **mono sum `(L+R)/2`** of the channels (amended 2026-12-08, 0.2.0; before, the
+  peaks were of the louder channel, see "Mono-sum envelope");
 - `ceil(frames·150/rate)` entries, which is exactly rekordbox's PWV3 count (ADR-020).
 
 ## Decision
@@ -45,15 +47,17 @@ track by PWV3 length, with alignment best at lag 0). Below, `share` is
 window's values. The parameters are named constants in `src/anlz/envelope.rs`.
 
 - **PWV3** (150/s, one entry per entry):
-  - height = `round(28 · peak^2.5)`, so 0 to 28;
-  - whiteness = `round(12.5 · share − 4.5)`, clamped to 0..=7. It is 7 when the bands sum
+  - height = `min(round(33 · peak^2.1), 31)` (0.2.0; before: `round(28 · peak^2.5)`, so 0
+    to 28);
+  - whiteness = `round(10 · share − 2.25)` (0.2.0; before: `12.5 · share − 4.5`), clamped
+    to 0..=7. It is 7 when the bands sum
     to 0 (rekordbox writes silence as `0xe0`), and 5 without bands (rekordbox's modal
     overview whiteness).
 - **PWAV** (400 columns): column j covers entries `[j·n/400, (j+1)·n/400)` in integer
   arithmetic.
-  - Height = `round(1.35 · dB + 29.5)` of the window's **low band**, clamped to 2..=31.
-    Without bands it is `round(2.15 · dB + 27)` of the window's peaks. A window of rms 0
-    has the floor height 2.
+  - Height = `round(1.25 · dB + 29.5)` of the window's **low band**, clamped to 2..=31.
+    Without bands it is `round(1.85 · dB + 29)` of the window's peaks. A window of rms 0
+    has the floor height 2. (Before 0.2.0: `1.35 · dB + 29.5` and `2.15 · dB + 27`.)
   - Whiteness (**amended 2026-12-08, 0.1.2**, see "Recalibration on 85 tracks"): 5 below
     height 5, 4 below height 11. Otherwise it is a step of the window's **high-band share**
     `high / (low + mid + high)` of the summed bands: 0 below 0.08, 2 below 0.17, else 3.
@@ -61,8 +65,9 @@ window's values. The parameters are named constants in `src/anlz/envelope.rs`.
     rekordbox's silent PWAV. (Before 0.1.2: 5 below height 7, otherwise
     `round(1 + 2 · share)`.)
 - **PWV2** (100 columns): the same windows over 100 columns. Height =
-  `round(0.5 · dB + 17.5)` of the low band (0.1.2; before: `0.4 · dB + 16.5`), or `round(0.55 · dB + 15.5)` of the peaks
-  without bands, clamped to 1..=15. Silence is 1, which is rekordbox's silent PWV2. It has
+  `round(0.5 · dB + 17.5)` of the low band (0.1.2; before: `0.4 · dB + 16.5`), or
+  `round(0.75 · dB + 18)` of the peaks without bands (0.2.0; before: `0.55 · dB + 15.5`),
+  clamped to 1..=15. Silence is 1, which is rekordbox's silent PWV2. It has
   no whiteness bits.
 - **Short tracks:** if a track has fewer entries than columns, empty windows take the
   previous column's value. Leading empty windows are byte 0, which affects only tracks
@@ -116,6 +121,36 @@ Results, fitted on 4/5 of the tracks and tested on the held-out fifth, 5 folds:
   with MAE 1.19 → 1.08 (cross-validated) and 1.04 fitted on all 85.
 - **PWV2 height:** `0.5 · dB + 17.5`, MAE 1.30 → 1.27.
 
+### Mono-sum envelope (2026-12-08, 0.2.0)
+
+On the CDJs, MDMA's large waveform stood visibly taller than rekordbox's on loud, wide-stereo
+tracks. The PWV3 height MAE of 1.81 was mostly that. MDMA added `peak_mono`, the peak of
+`(L+R)/2` per window, to the 16 cdj-media-calib envelopes. Against rekordbox's PWV3 it gave
+MAE 0.28, against 1.64 for the louder channel's peak. rekordbox draws the mono sum.
+
+MDMA then computed peak, low, mid and high from the mono sum (rms unchanged) for all four
+sets, marked `"mix": "mono-sum"` in its JSON. We refitted every constant with 5-fold
+cross-validation on 92 distinct tracks: hw1 6, ronas-set 4, cdj-media-calib 16 (now a
+complete rekordbox export) and november-vibe 66. Pairing correlates with the new PWV3
+height. Every fold chose the same PWV3 parameters.
+
+| quantity        | 0.1.2 constants, loudest channel | 0.2.0 constants, mono sum (CV) |
+|-----------------|----------------------------------|--------------------------------|
+| PWV3 height     | 1.81                             | 0.36                           |
+| PWV3 whiteness  | 0.60                             | 0.47                           |
+| PWAV height     | 1.92                             | 1.88                           |
+| PWAV whiteness  | 1.04                             | 1.04 (steps unchanged)         |
+| PWV2 height     | 1.24                             | 1.23 (constants unchanged)     |
+
+- The large waveform now matches rekordbox to within ±1 in 97% of entries.
+- The overviews follow the low band's rms. Mono summing changes that rms little, so they gain
+  little. Their remaining error is largest on the ronas-set (PWAV height 3.1), and its cause is
+  still open.
+- The no-bands curves were refitted on the mono peaks: PWAV `1.85 · dB + 29`, PWV2
+  `0.75 · dB + 18`.
+- Envelopes of the louder channel map too high with these constants. This is a semantic change
+  of the input, hence 0.2.0. MDMA switches its analyser to mono-sum when it moves to 0.2.0.
+
 The mapping lives in `anlz` as pure functions from `Envelope` to the three waveform types,
 so the mapping can be tested without the builder.
 
@@ -136,10 +171,10 @@ so the mapping can be tested without the builder.
 ## Consequences
 
 - **Calibration:** first done on the 6 hw1 tracks, then checked and refined on 85 tracks
-  (0.1.2). `tests/waveform_calibration_local.rs` pairs the four local fixture sets and asserts
-  per-set and overall bounds just past the achieved values: over the 85 tracks, MAE is 1.81
-  for PWV3 height, 0.60 for PWV3 whiteness, 1.92 for PWAV height, 1.04 for PWAV whiteness and
-  1.24 for PWV2 height. Any change to a constant has to re-pin them. On the 6 hw1 tracks alone
+  (0.1.2), then refitted on 92 mono-sum envelopes (0.2.0). `tests/waveform_calibration_local.rs`
+  pairs the four local fixture sets and asserts per-set and overall bounds just past the
+  achieved values: over the 92 tracks, MAE is about 0.36 for PWV3 height, 0.47 for PWV3
+  whiteness, 1.87 for PWAV height, 1.04 for PWAV whiteness and 1.23 for PWV2 height. Any change to a constant has to re-pin them. On the 6 hw1 tracks alone
   the 0.1.2 whiteness and PWV2 rules are slightly worse than the 0.1.1 rules; across all 85
   they're better.
 - **Low band dependence:** the preview heights use the low band when bands are given.

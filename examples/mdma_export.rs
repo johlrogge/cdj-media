@@ -24,7 +24,8 @@
 //!   `<dir>/<k>.waveform.json` for manifest line k (1-based), when that file exists. It is
 //!   MDMA's envelope JSON: its `peak` and its `low`, `mid` and `high` bands are taken, other
 //!   keys ignored. It is refused unless its `format` is `"mdma-waveform-envelope"`, its
-//!   `per_second` 150, and its `frames` and `sample_rate` the AIFF's;
+//!   `per_second` 150, its `mix` `"mono-sum"` (the 0.2.0 mapping needs mono-sum envelopes),
+//!   and its `frames` and `sample_rate` the AIFF's;
 //! - with `--artwork <dir>`, the bytes of `<dir>/<k>.jpg` as its artwork, for manifest line
 //!   k (1-based), when that file exists; otherwise no artwork. The bytes are passed as given,
 //!   with no image processing; the builder refuses data that is not a JPEG.
@@ -572,10 +573,16 @@ const ENVELOPE_FORMAT: &str = "mdma-waveform-envelope";
 /// The entries a second of an envelope, as [`Envelope`] takes them.
 const ENVELOPE_PER_SECOND: u64 = 150;
 
+/// The mix an envelope's peaks must be of: the mono sum `(L + R) / 2`, on which the 0.2.0
+/// mapping is calibrated. MDMA's older envelopes, of the louder channel, say
+/// `"loudest-channel"`.
+const ENVELOPE_MIX: &str = "mono-sum";
+
 /// The envelope of an MDMA waveform envelope JSON (`"mdma-waveform-envelope"`, 150 entries
-/// a second) for the audio `aiff`: its `peak` and its `low`, `mid` and `high` bands. Other
-/// keys are ignored. Refused when the format, the rate of entries, or the frames or sample
-/// rate of the audio it was made from differ.
+/// a second, of the mono sum) for the audio `aiff`: its `peak` and its `low`, `mid` and
+/// `high` bands. Other keys are ignored. Refused when the format, the rate of entries, the
+/// mix (missing or other than `"mono-sum"`), or the frames or sample rate of the audio it
+/// was made from differ.
 fn parse_envelope(text: &str, aiff: AiffInfo) -> Result<Envelope, String> {
     let json: Value = serde_json::from_str(text).map_err(|e| format!("not JSON: {e}"))?;
     if json["format"].as_str() != Some(ENVELOPE_FORMAT) {
@@ -583,6 +590,11 @@ fn parse_envelope(text: &str, aiff: AiffInfo) -> Result<Envelope, String> {
     }
     if json["per_second"].as_u64() != Some(ENVELOPE_PER_SECOND) {
         return Err(format!("its per_second is not {ENVELOPE_PER_SECOND}"));
+    }
+    if json["mix"].as_str() != Some(ENVELOPE_MIX) {
+        return Err(format!(
+            "its mix is not {ENVELOPE_MIX:?}; the 0.2.0 mapping needs mono-sum envelopes"
+        ));
     }
     if json["frames"].as_u64() != Some(u64::from(aiff.frames)) {
         return Err(format!(
@@ -1335,7 +1347,7 @@ mod tests {
         let mut json: Value = serde_json::from_str(
             r#"{"format":"mdma-waveform-envelope","version":1,"source":"x.aiff",
                 "source_sha256":"00","audio_hash":"11","sample_rate":44100,"channels":2,
-                "frames":882,"per_second":150,"crossovers_hz":[200,2000],
+                "frames":882,"per_second":150,"mix":"mono-sum","crossovers_hz":[200,2000],
                 "peak":[0.0,0.5,1.0],"low":[0.25,0.5,0.75],"mid":[0.1,0.2,0.3],
                 "high":[1.0,0.0,0.125],"rms":[0.0,0.3,0.6]}"#,
         )
@@ -1366,6 +1378,19 @@ mod tests {
         let wrong_rate = envelope_json(|j| j["per_second"] = 75.into());
         let err = parse_envelope(&wrong_rate, ENVELOPE_AIFF).unwrap_err();
         assert!(err.contains("per_second"), "{err}");
+    }
+
+    #[test]
+    fn an_envelope_json_not_of_the_mono_sum_is_refused() {
+        assert!(parse_envelope(&envelope_json(|_| {}), ENVELOPE_AIFF).is_ok());
+        let loudest = envelope_json(|j| j["mix"] = "loudest-channel".into());
+        let err = parse_envelope(&loudest, ENVELOPE_AIFF).unwrap_err();
+        assert!(err.contains("mono-sum"), "{err}");
+        let unmixed = envelope_json(|j| {
+            j.as_object_mut().unwrap().remove("mix");
+        });
+        let err = parse_envelope(&unmixed, ENVELOPE_AIFF).unwrap_err();
+        assert!(err.contains("mono-sum"), "{err}");
     }
 
     #[test]
@@ -2151,14 +2176,14 @@ mod tests {
         }
 
         /// Builds the MDMA export with `--envelopes`, from a directory that holds each
-        /// manifest track's envelope of `local-fixtures/mdma-export/envelopes` as
+        /// manifest track's mono-sum envelope of `local-fixtures/monosum/hw1` as
         /// `<k>.waveform.json`, matched by its `frames` to the track's AIFF. Every track's
         /// PWV3 is then the envelope's, not the flat placeholder.
         #[test]
         fn the_mdma_export_with_envelopes_has_waveforms_that_are_not_flat() {
             let (Some(dir), Some(source)) = (
                 common::local_fixture("mdma-export"),
-                common::local_fixture("mdma-export/envelopes"),
+                common::local_fixture("monosum/hw1"),
             ) else {
                 return;
             };

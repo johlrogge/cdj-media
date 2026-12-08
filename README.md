@@ -100,19 +100,22 @@ count, from which the row's duration and every waveform length follow.
 ### Mapping a 150/s envelope to Pioneer's waveforms (ADR-021)
 
 From a linear peak envelope at 150 entries per second, with low/mid/high bands (crossovers
-200 Hz and 2.5 kHz), fitted to rekordbox's own output. Last recalibrated on 85 tracks with
-cross-validation:
+200 Hz and 2.5 kHz), fitted to rekordbox's own output. rekordbox's waveforms follow the
+**mono sum** `(L + R) / 2` of the channels, not the louder channel, so every peak and band
+peak is of the mono sum over each 1/150 s window (since 0.2.0). Last recalibrated on 92
+tracks with 5-fold cross-validation:
 - **PWV3 (large):**
-  - height = `round(28 · peak^2.5)`;
-  - whiteness = `round(12.5 · (mid+high)/sum − 4.5)`, within 0..7.
+  - height = `min(round(33 · peak^2.1), 31)`;
+  - whiteness = `round(10 · (mid+high)/sum − 2.25)`, within 0..7.
 - **PWAV (overview, 400 columns):**
-  - height = `round(1.35 · dB(rms of the low band) + 29.5)`, within 2..31;
+  - height = `round(1.25 · dB(rms of the low band) + 29.5)`, within 2..31 (without bands,
+    `round(1.85 · dB(rms of the peaks) + 29)`);
   - whiteness steps on the high band's share of the column: 0 below 0.08, 2 below 0.17,
     else 3; 4 for columns below height 11 and 5 below height 5.
 - **PWV2 (100 columns):** height = `round(0.5 · dB(rms of the low band) + 17.5)`, within
-  1..15.
+  1..15 (without bands, `round(0.75 · dB(rms of the peaks) + 18)`).
 
-Mean errors against rekordbox are about 1.8 (PWV3 height), 0.6 (PWV3 whiteness), 1.9
+Mean errors against rekordbox are about 0.36 (PWV3 height), 0.47 (PWV3 whiteness), 1.9
 (PWAV height), 1.0 (PWAV whiteness) and 1.2 (PWV2). rekordbox appears to apply a per-track
 gain to the overview that a plain envelope doesn't explain.
 
