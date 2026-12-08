@@ -21,8 +21,9 @@ use crate::error::EncodeError;
 /// # Mapping
 ///
 /// The mapping onto Pioneer's bytes is calibrated against rekordbox's waveforms of 6 tracks
-/// (ADR-021). `share` is `(mid + high) / (low + mid + high)`, and dB is `20 · log10` of the
-/// root mean square of a window's values.
+/// and recalibrated on 85 (ADR-021). `share` is `(mid + high) / (low + mid + high)`, the
+/// high share is `high / (low + mid + high)`, and dB is `20 · log10` of the root mean square
+/// of a window's values.
 ///
 /// - **`PWV3`** ([`WaveformDetail::from_envelope`]): one column per entry, of height
 ///   `round(28 · peak^2.5)`; its whiteness is `round(12.5 · share - 4.5)` within 0..=7 when
@@ -30,10 +31,11 @@ use crate::error::EncodeError;
 /// - **`PWAV`** ([`WaveformPreview::from_envelope`]): column `j` of 400 covers the entries
 ///   `[j·n/400, (j+1)·n/400)`, in integer arithmetic. Its height is
 ///   `round(1.35 · dB + 29.5)` of the window's low band, or `round(2.15 · dB + 27)` of its
-///   peaks without bands, within 2..=31. Below height 7 its whiteness is 5; otherwise
-///   `round(1 + 2 · share)` of the window's summed bands, or 2 without bands.
+///   peaks without bands, within 2..=31. Its whiteness is 5 below height 5 and 4 below
+///   height 11. Louder, it steps with the high share of the window's summed bands: 0 below
+///   0.08, 2 below 0.17, else 3; or 2 without bands. Silence is `0xa2`, as rekordbox's.
 /// - **`PWV2`** ([`TinyWaveformPreview::from_envelope`]): the same windows over 100
-///   columns, of height `round(0.4 · dB + 16.5)` of the low band, or `round(0.55 · dB +
+///   columns, of height `round(0.5 · dB + 17.5)` of the low band, or `round(0.55 · dB +
 ///   15.5)` of the peaks without bands, within 1..=15, without whiteness.
 /// - **Short tracks**: a column whose window is empty, when the track has fewer entries
 ///   than columns, takes the previous column's byte, or 0 for the first. So the first
@@ -118,12 +120,22 @@ const DETAIL_WHITENESS_OFFSET: f32 = 4.5;
 const SILENT_DETAIL_WHITENESS: u8 = MAX_WHITENESS;
 
 /// A `PWAV` column below this height is quiet, of whiteness [`NO_BANDS_WHITENESS`].
-const PREVIEW_QUIET_HEIGHT: u8 = 7;
+const PREVIEW_QUIET_HEIGHT: u8 = 5;
 
-/// A loud `PWAV` column's whiteness: `round(PREVIEW_WHITENESS_BASE +
-/// PREVIEW_WHITENESS_SCALE · share)` of its summed bands, so 1 to 3; 2 without bands.
-const PREVIEW_WHITENESS_BASE: f32 = 1.0;
-const PREVIEW_WHITENESS_SCALE: f32 = 2.0;
+/// A `PWAV` column of at least [`PREVIEW_QUIET_HEIGHT`] but below this height is hushed, of
+/// whiteness [`PREVIEW_HUSHED_WHITENESS`].
+const PREVIEW_HUSHED_HEIGHT: u8 = 11;
+const PREVIEW_HUSHED_WHITENESS: u8 = 4;
+
+/// A loud `PWAV` column's whiteness steps with the high band's share
+/// `high / (low + mid + high)` of its summed bands: [`PREVIEW_DULL_WHITENESS`] below
+/// [`PREVIEW_DULL_SHARE`], [`PREVIEW_MIXED_WHITENESS`] below [`PREVIEW_MIXED_SHARE`], else
+/// [`PREVIEW_BRIGHT_WHITENESS`]; [`PREVIEW_NO_BANDS_WHITENESS`] without bands.
+const PREVIEW_DULL_SHARE: f32 = 0.08;
+const PREVIEW_MIXED_SHARE: f32 = 0.17;
+const PREVIEW_DULL_WHITENESS: u8 = 0;
+const PREVIEW_MIXED_WHITENESS: u8 = 2;
+const PREVIEW_BRIGHT_WHITENESS: u8 = 3;
 const PREVIEW_NO_BANDS_WHITENESS: u8 = 2;
 
 /// A preview column's height curve: `round(per_db · dB + offset)` clamped to
@@ -160,8 +172,8 @@ const PREVIEW_PEAK_CURVE: Curve = Curve {
 
 /// `PWV2` height from the low band's rms.
 const TINY_LOW_CURVE: Curve = Curve {
-    per_db: 0.4,
-    offset: 16.5,
+    per_db: 0.5,
+    offset: 17.5,
     floor: TINY_FLOOR,
     max: MAX_TINY_HEIGHT,
 };
@@ -241,16 +253,32 @@ impl Envelope {
         }
     }
 
-    /// The `PWAV` whiteness of `window` whose column has height `height`.
+    /// The `PWAV` whiteness of `window` whose column has height `height`: quiet below
+    /// [`PREVIEW_QUIET_HEIGHT`], hushed below [`PREVIEW_HUSHED_HEIGHT`], otherwise a step of
+    /// the summed bands' high share, or [`PREVIEW_NO_BANDS_WHITENESS`] without bands.
     fn preview_whiteness(&self, window: Range<usize>, height: u8) -> u8 {
         if height < PREVIEW_QUIET_HEIGHT {
             return NO_BANDS_WHITENESS;
         }
-        self.share(window)
-            .map_or(PREVIEW_NO_BANDS_WHITENESS, |share| {
-                // Within 1..=3, so the cast neither truncates nor saturates.
-                (PREVIEW_WHITENESS_BASE + PREVIEW_WHITENESS_SCALE * share).round() as u8
-            })
+        if height < PREVIEW_HUSHED_HEIGHT {
+            return PREVIEW_HUSHED_WHITENESS;
+        }
+        let Some(bands) = &self.bands else {
+            return PREVIEW_NO_BANDS_WHITENESS;
+        };
+        let sum = |band: &[f32]| band[window.clone()].iter().sum::<f32>();
+        let (low, mid, high) = (sum(&bands.low), sum(&bands.mid), sum(&bands.high));
+        let total = low + mid + high;
+        // No band energy means no low band either, so the floor height: quiet. Kept for
+        // completeness.
+        if total <= 0.0 {
+            return NO_BANDS_WHITENESS;
+        }
+        match high / total {
+            share if share < PREVIEW_DULL_SHARE => PREVIEW_DULL_WHITENESS,
+            share if share < PREVIEW_MIXED_SHARE => PREVIEW_MIXED_WHITENESS,
+            _ => PREVIEW_BRIGHT_WHITENESS,
+        }
     }
 
     /// `count` columns, column `j` made by `make` from the entries
@@ -388,7 +416,8 @@ mod tests {
     /// whiteness without bands, and a quiet PWAV column's.
     const NO_BANDS: u8 = 5 << 5;
 
-    /// Whiteness 2 in the high three bits: a loud PWAV column's without bands.
+    /// Whiteness 2 in the high three bits: a loud PWAV column's (height 11 or more) without
+    /// bands.
     const LOUD: u8 = 2 << 5;
 
     #[test]
@@ -463,7 +492,8 @@ mod tests {
             [2, 9, 14, 22, 27]
         );
         let whiteness: Vec<u8> = preview.whitenesses().collect();
-        assert_eq!([whiteness[0], whiteness[399]], [5, 2]);
+        // Below height 5, 5; below 11, 4; louder, 2 without bands.
+        assert_eq!([whiteness[0], whiteness[150], whiteness[399]], [5, 4, 2]);
         let tiny: Vec<u8> = TinyWaveformPreview::from_envelope(&envelope)
             .heights()
             .collect();
@@ -511,23 +541,51 @@ mod tests {
         assert_eq!(entry(0.0, 0.0, 0.0), 7);
     }
 
+    /// Whiteness 4 in the high three bits: a PWAV column of height 5 to 10.
+    const HUSHED: u8 = 4 << 5;
+
     #[test]
-    fn preview_whiteness_is_5_below_height_7() {
-        // Without bands: 0.34 is -9.37 dB, so round(6.85) = 7, loud; 0.32 is -9.90 dB,
-        // round(5.72) = 6, quiet.
-        let loud = WaveformPreview::from_envelope(&peaks(vec![0.34; 800]));
-        assert_eq!(loud.data(), [LOUD | 7; 400]);
-        let quiet = WaveformPreview::from_envelope(&peaks(vec![0.32; 800]));
-        assert_eq!(quiet.data(), [NO_BANDS | 6; 400]);
+    fn preview_whiteness_is_5_below_height_5_and_4_below_height_11() {
+        // Without bands, round(2.15 · dB + 27): 0.29 is -10.75 dB, so round(3.88) = 4;
+        // 0.305 -10.31 dB, round(4.83) = 5; 0.4 -7.96 dB, round(9.89) = 10; 0.42 -7.54 dB,
+        // round(10.80) = 11, loud.
+        let preview = |p| WaveformPreview::from_envelope(&peaks(vec![p; 800]));
+        assert_eq!(preview(0.29).data(), [NO_BANDS | 4; 400]);
+        assert_eq!(preview(0.305).data(), [HUSHED | 5; 400]);
+        assert_eq!(preview(0.4).data(), [HUSHED | 10; 400]);
+        assert_eq!(preview(0.42).data(), [LOUD | 11; 400]);
+    }
+
+    #[test]
+    fn loud_preview_whiteness_steps_with_the_high_bands_share() {
+        // Low 0.5 is height 21, loud; the high band's share of the summed bands is 0 below
+        // 0.08, 2 below 0.17, else 3. The mid band only dilutes the share.
+        let whiteness = |mid: f32, high: f32| {
+            let envelope = Envelope::new(
+                vec![1.0; 800],
+                bands(vec![0.5; 800], vec![mid; 800], vec![high; 800]),
+            );
+            let preview = WaveformPreview::from_envelope(&envelope.unwrap());
+            assert!(preview.heights().all(|h| h == 21));
+            let whiteness: Vec<u8> = preview.whitenesses().collect();
+            assert!(whiteness.iter().all(|&w| w == whiteness[0]));
+            whiteness[0]
+        };
+        // high / (0.5 + high): 0.05, 0.12, 0.2.
+        assert_eq!(whiteness(0.0, 0.5 * 0.05 / 0.95), 0);
+        assert_eq!(whiteness(0.0, 0.5 * 0.12 / 0.88), 2);
+        assert_eq!(whiteness(0.0, 0.125), 3);
+        // A loud mid band without high is still 0.
+        assert_eq!(whiteness(1.0, 0.0), 0);
     }
 
     #[test]
     fn preview_heights_follow_the_low_band_and_whiteness_the_windows_summed_bands() {
         // Two entries a column, low 0.5 (-6.02 dB: round(1.35 · -6.02 + 29.5) = 21) and
-        // mid and high 1, a share of 0.8: round(1 + 2 · 0.8) = 3. The peaks don't count.
-        // Column 0: entry 0 has no mid or high, entry 1 mid and high 0.1: summed 0.2 / 1.2,
-        // so round(1.33) = 1 (averaging the entries' whitenesses, 1 and 2, would give 2).
-        // Column 1 has no low band: height 2, quiet, so 5. Column 2: no mid or high, 1.
+        // mid and high 1, a high share of 0.4: 3. The peaks don't count.
+        // Column 0: entry 0 has no mid or high, entry 1 mid and high 0.1: summed high share
+        // 0.1 / 1.2 = 0.083, so 2 (entry 0 alone would be 0, entry 1 alone 2).
+        // Column 1 has no low band: height 2, quiet, so 5. Column 2: no mid or high, 0.
         let mut low = vec![0.5; 800];
         let mut mid = vec![1.0; 800];
         (low[2], low[3]) = (0.0, 0.0);
@@ -539,13 +597,29 @@ mod tests {
         assert_eq!(heights[..4], [21, 2, 21, 21]);
         assert!(heights[2..].iter().all(|&h| h == 21));
         let whiteness: Vec<u8> = preview.whitenesses().collect();
-        assert_eq!(whiteness[..4], [1, 5, 1, 3]);
+        assert_eq!(whiteness[..4], [2, 5, 0, 3]);
         // PWV2 from the low band too, without whiteness: column 0's rms, with two of eight
-        // entries 0, is -7.27 dB, so round(0.4 · -7.27 + 16.5) = 14; the rest -6.02 dB, 14.
+        // entries 0, is -7.27 dB, so round(0.5 · -7.27 + 17.5) = 14; the rest -6.02 dB, 14.
         assert_eq!(
             TinyWaveformPreview::from_envelope(&envelope).data(),
             [14; 100]
         );
+    }
+
+    #[test]
+    fn tiny_heights_follow_the_calibrated_low_band_curve() {
+        // round(0.5 · dB + 17.5) of the low band's rms, within 1..=15: 0.05 is -26.02 dB, so
+        // round(4.49) = 4; 0.07 -23.10 dB, round(5.95) = 6; 0.3 -10.46 dB, round(12.27) =
+        // 12; 1 is 0 dB, 17.5 clamped to 15.
+        let tiny = |low| {
+            let silent = || vec![0.0; 800];
+            let envelope = Envelope::new(vec![1.0; 800], bands(vec![low; 800], silent(), silent()));
+            TinyWaveformPreview::from_envelope(&envelope.unwrap())
+        };
+        assert_eq!(tiny(0.05).data(), [4; 100]);
+        assert_eq!(tiny(0.07).data(), [6; 100]);
+        assert_eq!(tiny(0.3).data(), [12; 100]);
+        assert_eq!(tiny(1.0).data(), [15; 100]);
     }
 
     #[test]
