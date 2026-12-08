@@ -54,6 +54,9 @@ pub struct Database {
     /// `playlists`, so entries of a missing playlist load and are reported; `None` is an
     /// entry row's track or playlist of 0, which loads and is reported too.
     playlist_tracks: PlaylistTracks,
+    /// The date the database was created, from or for the table 19 row (ADR-022). The row's
+    /// track count is not kept: `to_pdb` writes the database's own.
+    creation_date: Option<String>,
 }
 
 /// Defines the iterator and lookup by id of one table.
@@ -142,7 +145,22 @@ impl Database {
             artworks: BTreeMap::new(),
             playlists: BTreeMap::new(),
             playlist_tracks: BTreeMap::new(),
+            creation_date: None,
         }
+    }
+
+    /// The date the database was created, `YYYY-MM-DD`, if it has one (ADR-022): what the
+    /// present table 19 row of a loaded file holds. [`new`](Self::new) has none.
+    pub fn creation_date(&self) -> Option<&str> {
+        self.creation_date.as_deref()
+    }
+
+    /// Sets the creation date, `YYYY-MM-DD` as rekordbox writes it, or clears it with
+    /// `None`. With a date, [`to_pdb`](Self::to_pdb) writes the table 19 row that the
+    /// CDJ-2000NXS needs for its INFO screen (ADR-022). The text is not checked; one too long
+    /// for the row fails `to_pdb`.
+    pub fn set_creation_date(&mut self, date: Option<&str>) {
+        self.creation_date = date.map(str::to_owned);
     }
 
     /// The tracks of playlist `id`, in order; empty for a folder, an empty playlist or an
@@ -287,6 +305,7 @@ impl Database {
             artworks: load(pdb)?,
             playlists: load(pdb)?,
             playlist_tracks: load_playlist_tracks(pdb)?,
+            creation_date: load_creation_date(pdb),
         })
     }
 
@@ -372,7 +391,9 @@ impl Database {
     /// each table in id order, colours included, so renamed colours keep their names. A
     /// database without colours gets rekordbox's defaults, as `write_pdb` does. Playlists
     /// and folders are written in id order, then each playlist's tracks as entries 1, 2, …,
-    /// by playlist id. The history tables are empty.
+    /// by playlist id. With a [`creation_date`](Self::creation_date), table 19 holds one
+    /// row of the database's track count and that date (ADR-022); without one it is empty,
+    /// as are the history playlist tables.
     ///
     /// # Errors
     ///
@@ -432,6 +453,15 @@ impl Database {
                 let row = super::PlaylistEntry::new(index, track, playlist);
                 rows.push(ExportRow::PlaylistEntry(row));
             }
+        }
+        if let Some(date) = &self.creation_date {
+            let count =
+                u32::try_from(self.tracks.len()).map_err(|_| EncodeError::ValueOutOfRange {
+                    context: "pdb database info track_count",
+                })?;
+            rows.push(ExportRow::DatabaseInfo(super::DatabaseInfo::new(
+                count, date,
+            )));
         }
         writer::write_pdb(PAGE_LEN, rows)
     }
@@ -619,6 +649,18 @@ fn load_playlist_tracks(pdb: &Pdb) -> Result<PlaylistTracks, DecodeError> {
         .into_iter()
         .map(|(playlist, entries)| (playlist, entries.into_values().collect()))
         .collect())
+}
+
+/// The creation date of the first present table 19 row (ADR-022). Deleted rows are
+/// skipped, and a row that doesn't decode is no date: the row is not library data, so it
+/// never stops a load.
+fn load_creation_date(pdb: &Pdb) -> Option<String> {
+    let raw = pdb
+        .table_pages(ExportTable::History)
+        .flat_map(Page::rows)
+        .next()?;
+    let row = super::DatabaseInfo::decode(&raw).ok()?;
+    Some(row.date().as_str().to_owned())
 }
 
 /// Every present row of `M`'s table, keyed by id.

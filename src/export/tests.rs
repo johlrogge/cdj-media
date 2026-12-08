@@ -43,8 +43,30 @@ fn an_empty_builder_gives_an_export_pdb_of_an_empty_database() {
     let export = ExportBuilder::new(date()).build().unwrap();
     let paths: Vec<&str> = export.files().map(|(p, _)| p.as_str()).collect();
     assert_eq!(paths, [EXPORT_PDB]);
-    assert_eq!(database(&export), Database::new());
+    // Empty but for the creation date, the builder's date (ADR-022).
+    let mut empty = Database::new();
+    empty.set_creation_date(Some("2026-11-19"));
+    assert_eq!(database(&export), empty);
     assert_eq!(export.audio_destinations().count(), 0);
+}
+
+/// Every export has the table 19 row (ADR-022): the export's track count and the builder's
+/// date, which the CDJ-2000NXS needs for its INFO screen.
+#[test]
+fn the_export_pdb_has_the_database_info_row() {
+    let mut builder = ExportBuilder::new(date());
+    builder.add_track(track("A", "B", "1.aiff")).unwrap();
+    builder.add_track(track("A", "B", "2.aiff")).unwrap();
+    let export = builder.build().unwrap();
+    let bytes = export.file(&export_pdb_path()).unwrap();
+    let pdb = Pdb::from_bytes(bytes).unwrap();
+    let rows: Vec<crate::pdb::DatabaseInfo> = pdb
+        .table_pages(crate::pdb::ExportTable::History)
+        .flat_map(|page| page.rows())
+        .map(|raw| crate::pdb::DatabaseInfo::decode(&raw).unwrap())
+        .collect();
+    assert_eq!(rows, [crate::pdb::DatabaseInfo::new(2, "2026-11-19")]);
+    assert_eq!(database(&export).creation_date(), Some("2026-11-19"));
 }
 
 #[test]
@@ -702,6 +724,76 @@ fn a_constant_grid_without_beats_keeps_its_tempo() {
     );
     let db = database(&export);
     assert_eq!(db.track(id).unwrap().tempo(), Bpm::from_centi(12_800));
+}
+
+/// The row tempo and the number of `.DAT` beats of one track added with `grid` and `tempo`.
+fn tempo_and_beats(grid: Grid, tempo: Option<Bpm>) -> (Bpm, Option<usize>) {
+    let mut builder = ExportBuilder::new(date());
+    let id = builder
+        .add_track(NewTrack {
+            grid,
+            tempo,
+            ..track("A", "B", "c.aiff")
+        })
+        .unwrap();
+    let export = builder.build().unwrap();
+    let beats = dat(&export, id).beat_grid().map(|g| g.beats().len());
+    (database(&export).track(id).unwrap().tempo(), beats)
+}
+
+/// Without a grid, the row's tempo is the track's own, and the `.DAT`'s PQTZ stays empty
+/// (issue #6).
+#[test]
+fn without_a_grid_the_row_tempo_is_the_tracks_tempo() {
+    let tempo = Some(Bpm::from_centi(12_600));
+    assert_eq!(
+        tempo_and_beats(Grid::None, tempo),
+        (Bpm::from_centi(12_600), Some(0))
+    );
+}
+
+#[test]
+fn without_a_grid_or_a_tempo_the_row_tempo_is_zero() {
+    assert_eq!(
+        tempo_and_beats(Grid::None, None),
+        (Bpm::from_centi(0), Some(0))
+    );
+}
+
+/// A grid's tempo wins over the track's own (issue #6).
+#[test]
+fn a_grids_tempo_wins_over_the_tracks_tempo() {
+    let tempo = Some(Bpm::from_centi(12_600));
+    let constant = Grid::Constant {
+        first_beat: Millis::new(0),
+        tempo: Bpm::from_centi(12_800),
+    };
+    assert_eq!(tempo_and_beats(constant, tempo).0, Bpm::from_centi(12_800));
+    let beat = Beat::new(BeatInBar::One, Bpm::from_centi(12_750), Millis::new(0));
+    let beats = Grid::Beats(BeatGrid::new(vec![beat]));
+    assert_eq!(
+        tempo_and_beats(beats, tempo),
+        (Bpm::from_centi(12_750), Some(1))
+    );
+}
+
+/// A tempo of 0 is refused, with or without a grid: it's no tempo, which is `None`.
+#[test]
+fn a_tempo_of_zero_is_refused() {
+    let tempo = Some(Bpm::from_centi(0));
+    assert_refused(NewTrack { tempo, ..bad() }, "tempo");
+    let grid = Grid::Constant {
+        first_beat: Millis::new(0),
+        tempo: Bpm::from_centi(12_800),
+    };
+    assert_refused(
+        NewTrack {
+            grid,
+            tempo,
+            ..bad()
+        },
+        "tempo",
+    );
 }
 
 /// The start of a JPEG file: SOI, then an APP0 marker.

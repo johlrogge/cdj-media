@@ -85,6 +85,13 @@ Paths come from the library, never from the caller:
 
   The row's tempo is the grid's tempo. For `Beats` that is the first beat's tempo, or 0 when
   there are no beats.
+- **Tempo without a grid** (`NewTrack::tempo: Option<Bpm>`, issue #6, amended 2026-12-08):
+  - With `Grid::None`, the row's tempo is `tempo`, or 0 when it's `None`. The `.DAT` keeps its
+    empty PQTZ, so the player shows and sorts by the BPM but draws no grid.
+  - With a grid, the grid's tempo wins and `tempo` is ignored. Callers often hold an average
+    BPM that differs slightly from a grid's first beat, so a mismatch isn't an error.
+  - `Some` of tempo 0 is refused (`"tempo"`), as for `Grid::Constant`, with or without a
+    grid: it's invalid input either way.
 - **Cues:**
   - Hot cues A–C are `(HotCueSlot, CueSpan)` pairs, and memory cues are `CueSpan`s.
   - They keep the caller's order and are never sorted, because rekordbox doesn't sort.

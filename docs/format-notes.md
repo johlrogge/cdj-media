@@ -55,6 +55,21 @@ rekordbox-exported, CDJ-played stick.
   length and the u32 at 0x14 is `0x00960000` in all 826 `.EXT` files, as djl-analysis
   documents. Columns use all three whiteness bits (up to 7) and heights up to 31.
   No PWV3 has a header or body tail (826 of 826, 6 of 6 on rekordbox-hw1).
+- **Waveform values against an envelope** (`tests/waveform_calibration_local.rs`; the 6
+  hw1 tracks against MDMA's 150/s envelopes of the same audio, with linear peaks and
+  low/mid/high bands split at 200 and 2,500 Hz; ADR-021):
+  - Alignment is best at lag 0. PWAV and PWV2 windows of `[j·n/count, (j+1)·n/count)`
+    over the PWV3 length fit better than windows stretched by ±2%.
+  - PWV3 height follows the entry's peak on a power curve: `round(28 · peak^2.5)` has MAE
+    1.69 (33% exact). PWV3 whiteness follows `(mid + high) / (low + mid + high)`:
+    `round(12.5 · share − 4.5)` has MAE 0.61 (91% within ±1).
+  - PWAV and PWV2 heights follow the **low band**, roughly linear in dB of its rms over the
+    column's window: MAE 1.84 and 1.22. The full-band peak explains them much worse, and so
+    do rekordbox's own PWV3 heights (best linear fit from the window's PWV3 heights: MAE
+    2.2). Track loudness matters: two tracks with the same peaks and rms differ by about 5
+    in PWAV height.
+  - PWAV whiteness tracks loudness more than band balance: columns of height 0 to 7 are
+    mostly 4 or 5, louder ones mostly 0, 2 or 3. No band-share rule tried beats MAE 1.2.
 - **`.EXT` files** (`tests/anlz_local.rs::ext_files_survey`, both sticks; 826 tracks
   with a `.DAT` and an `.EXT` on the old stick, 6 on hw1):
   - **PMAI header:** always the modal `.DAT` header
@@ -437,6 +452,13 @@ old stick too. Checked by `src/pdb/writer/local_fresh.rs` (pages) and
   0 to 6 rising with each version, 4 zero bytes, then a 10-character date-shaped string, two
   bytes 0x19 0x1e (offsets of the next two strings), a 4-digit string and an empty string.
   The versions are equal from byte 8 on.
+  - **Corrected 2026-12-08 (ADR-022):** the u32 is the **track count**. It's 6 here, and
+    827 (0x33b) on the old stick, where the row before it holds 826. The date is the day the
+    database was created: the export date here, and the day the old stick's `rekordbox/`
+    folder was made. `"1000"` is the same on both sticks. The table is a database-info
+    row, not history.
+  - **The CDJ-2000NXS needs it:** without the present row, INFO is empty for every track,
+    and without a table 19 data page, artwork doesn't show either (`docs/hardware/info.md`).
 - **Against `write_pdb`** from the export's own typed rows (playlist rows included, since
   slice 7e2): ours has 40 pages, `next_unused_page` 53, `sequence` 14 and `unknown2` 5.
   25 pages are identical (the empty index pages, those of the playlist tables and tables 17

@@ -114,6 +114,8 @@ fn new_track(db: &Database, t: &Track, dat: &AnlzFile, ext: &AnlzFile) -> NewTra
         sample_depth: t.sample_depth(),
         bitrate: t.bitrate(),
         grid: Grid::Beats(dat.beat_grid().expect("PQTZ").clone()),
+        // The grid's tempo is the row's.
+        tempo: None,
         hot_cues,
         memory_cues,
         waveform: Waveform::Previews(

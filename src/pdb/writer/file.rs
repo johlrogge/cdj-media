@@ -28,7 +28,8 @@ pub(crate) fn next_unused_page(page_count: u32, tables: &[TablePointer]) -> u32 
 /// table, each table's rows in the order given. Colours are rekordbox's defaults
 /// ([`default_colors`]) unless `rows` holds colour rows; the browse columns and tables 17
 /// and 18 always hold rekordbox's rows ([`column_rows`], [`table_17_rows`],
-/// [`table_18_rows`]); the history and other unnamed tables are empty.
+/// [`table_18_rows`]); table 19 holds the database info rows given, if any (ADR-022), and
+/// the history playlist tables and other unnamed tables are empty.
 ///
 /// The layout follows the real stick where it shows a rule:
 ///

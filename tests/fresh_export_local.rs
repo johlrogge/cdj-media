@@ -275,6 +275,8 @@ fn fresh_export_database_rebuilds_with_rekordbox_ids() {
         ([6, 7, 4, 1, 0, 6, 8, 5], 0),
     );
     let mut new = Database::new();
+    // The creation date is not a record; it comes from table 19 (ADR-022).
+    new.set_creation_date(db.creation_date());
     let mut moved = 0;
     for row in &rows {
         let t = db.track(row.id()).expect("a loaded track");
@@ -389,6 +391,56 @@ fn fresh_export_database_survives_to_pdb() {
         (back.playlists().len(), back.dangling_references().count()),
         (1, 0),
     );
+    pins.check();
+}
+
+/// The fresh export's table 19 through `Database` (ADR-022): `from_pdb` reads the creation
+/// date of the present row, and `to_pdb` writes one row, on a table 19 data page, equal to
+/// rekordbox's byte for byte up to its 40 bytes but for `index_shift`: rekordbox's row is
+/// in slot 6 (0xc0) after 6 deleted versions, ours in slot 0.
+#[test]
+fn fresh_export_table_19_row_survives_to_pdb() {
+    let Some(root) = common::local_fixture(ROOT) else {
+        return;
+    };
+    let pdb = read_pdb(&root.join("rekordbox/export.pdb"));
+    let db = Database::from_pdb(&pdb).unwrap();
+    let written = Pdb::from_bytes(&db.to_pdb().unwrap().to_bytes().unwrap()).unwrap();
+    let rows = |pdb: &Pdb| -> Vec<Vec<u8>> {
+        pdb.table_pages(ExportTable::History)
+            .flat_map(|p| p.rows())
+            .map(|raw| raw.bytes()[..40].to_vec())
+            .collect()
+    };
+    let (theirs, ours) = (rows(&pdb), rows(&written));
+    let mut pins = Pins::default();
+    pins.eq("creation date", db.creation_date(), Some("2026-11-19"));
+    pins.eq(
+        "present rows, theirs and ours",
+        (theirs.len(), ours.len()),
+        (1, 1),
+    );
+    let shifts: Vec<[u8; 2]> = theirs.iter().chain(&ours).map(|r| [r[2], r[3]]).collect();
+    pins.eq(
+        "index_shift, theirs and ours",
+        shifts,
+        vec![[0xc0, 0], [0, 0]],
+    );
+    let masked = |rows: &[Vec<u8>]| -> Vec<Vec<u8>> {
+        rows.iter()
+            .map(|r| [&r[..2], &[0, 0], &r[4..]].concat())
+            .collect()
+    };
+    pins.eq(
+        "rows equal but for index_shift",
+        masked(&ours) == masked(&theirs),
+        true,
+    );
+    let page = written
+        .table_pages(ExportTable::History)
+        .nth(1)
+        .map(|p| p.page_index());
+    pins.eq("our table 19 data page", page, Some(40));
     pins.check();
 }
 

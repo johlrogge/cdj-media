@@ -103,7 +103,8 @@ impl AudioFormat {
 /// A track's beat grid.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Grid {
-    /// No grid: an empty `PQTZ` and tempo 0, the default.
+    /// No grid: an empty `PQTZ`, and the row's tempo is [`NewTrack::tempo`], or 0; the
+    /// default.
     #[default]
     None,
     /// A constant-tempo grid, expanded with
@@ -142,7 +143,7 @@ pub enum Waveform {
 /// What the caller knows about one track, for [`ExportBuilder::add_track`].
 ///
 /// [`Default`] gives empty text, zeros, no colour, [`AudioFormat::Aiff`], [`Grid::None`], no
-/// cues, [`Waveform::Flat`], no artwork and no dates of its own. Its sample rate of 0 is
+/// tempo, no cues, [`Waveform::Flat`], no artwork and no dates of its own. Its sample rate of 0 is
 /// refused, so a caller sets one.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct NewTrack {
@@ -201,6 +202,11 @@ pub struct NewTrack {
     pub bitrate: u32,
     /// The beat grid.
     pub grid: Grid,
+    /// The track's tempo, e.g. an average BPM, for the row when there is no grid: with
+    /// [`Grid::None`] the row's tempo is this, or 0 for `None`, and the `.DAT`'s `PQTZ`
+    /// stays empty, so the player shows and sorts by the BPM but draws no grid. With a
+    /// grid, the grid's tempo wins and this is ignored. Not 0.
+    pub tempo: Option<Bpm>,
     /// Hot cues A to C, in the order given; each slot at most once.
     pub hot_cues: Vec<(HotCueSlot, CueSpan)>,
     /// Memory points and loops, in the order given.
@@ -238,11 +244,14 @@ pub struct ExportBuilder {
 
 impl ExportBuilder {
     /// A builder with no tracks and no playlists. `date` is the date added and analysis
-    /// date of every track that doesn't give its own; the library reads no clock.
+    /// date of every track that doesn't give its own, and the database's creation date,
+    /// which gives every `export.pdb` its table 19 row (ADR-022); the library reads no clock.
     pub fn new(date: ExportDate) -> Self {
+        let mut database = Database::new();
+        database.set_creation_date(Some(&date.to_string()));
         Self {
             date,
-            database: Database::new(),
+            database,
             paths: ContentPathAllocator::new(),
             anlz_numbers: BTreeMap::new(),
             files: BTreeMap::new(),
@@ -263,7 +272,8 @@ impl ExportBuilder {
     /// from [`ArtworkPath::for_artwork`], one artwork row per track. Names go
     /// through the `find_or_insert_*` methods of [`Database`] exactly as given. The row's
     /// tempo is the grid's: [`Grid::Constant`]'s tempo even when the track is too short for
-    /// a beat, the first beat's of [`Grid::Beats`], 0 otherwise. Its duration is the whole
+    /// a beat, the first beat's of [`Grid::Beats`] or 0 when it has none; with [`Grid::None`],
+    /// [`NewTrack::tempo`], or 0 when that is `None`. Its duration is the whole
     /// seconds of `floor(frames · 1000 / rate)` ms, from [`NewTrack::frames`] and
     /// [`NewTrack::sample_rate`].
     ///
@@ -278,6 +288,7 @@ impl ExportBuilder {
     /// - artwork that doesn't start with the JPEG SOI marker (`"artwork"`);
     /// - a file name without an extension once sanitised (`"audio file name"`);
     /// - [`Grid::Constant`] of tempo 0 (`"grid tempo"`);
+    /// - a [`NewTrack::tempo`] of `Some` 0, with or without a grid (`"tempo"`);
     /// - a sample rate of 0 (`"track sample rate"`);
     /// - a length of 65,536 s or more (`"track duration"`);
     /// - a colour the database has no row for (`"track color"`);
@@ -293,6 +304,9 @@ impl ExportBuilder {
     pub fn add_track(&mut self, track: NewTrack) -> Result<TrackId, EncodeError> {
         check_cues(&track)?;
         check_name_rows(&track)?;
+        if track.tempo == Some(Bpm::from_centi(0)) {
+            return Err(EncodeError::ValueOutOfRange { context: "tempo" });
+        }
         if track
             .artwork
             .as_ref()
@@ -340,9 +354,13 @@ impl ExportBuilder {
             }
         };
         // The row's tempo is the grid's: a constant grid's tempo, even without beats, or
-        // the first beat's (one tempo throughout, as rekordbox's grids have).
+        // the first beat's (one tempo throughout, as rekordbox's grids have). Without a
+        // grid it is the track's own tempo, or 0, and the PQTZ stays empty (issue #6).
         let (grid, tempo) = match track.grid {
-            Grid::None => (BeatGrid::new(vec![]), Bpm::from_centi(0)),
+            Grid::None => (
+                BeatGrid::new(vec![]),
+                track.tempo.unwrap_or(Bpm::from_centi(0)),
+            ),
             Grid::Constant { first_beat, tempo } => {
                 let grid = ConstantGrid::new(first_beat, tempo, length.duration).ok_or(
                     EncodeError::ValueOutOfRange {

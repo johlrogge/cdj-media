@@ -3,10 +3,10 @@ use crate::DecodeErrorKind;
 use crate::encoding::{Bpm, StringForm};
 use crate::pdb::testutil::{LEN, data_page, file, row_index_len};
 use crate::pdb::{
-    Album as AlbumRow, Artist as ArtistRow, Artwork as ArtworkRow, Color as ColorRow, ExportRow,
-    ExportTable, FileType, Genre as GenreRow, Key as KeyRow, Label as LabelRow,
-    PlaylistEntry as PlaylistEntryRow, PlaylistNode as PlaylistNodeRow, Track as TrackRow,
-    TrackFields,
+    Album as AlbumRow, Artist as ArtistRow, Artwork as ArtworkRow, Color as ColorRow,
+    DatabaseInfo as DatabaseInfoRow, ExportRow, ExportTable, FileType, Genre as GenreRow,
+    Key as KeyRow, Label as LabelRow, PlaylistEntry as PlaylistEntryRow,
+    PlaylistNode as PlaylistNodeRow, Track as TrackRow, TrackFields,
 };
 
 /// `empty_candidate` of every synthetic table, also the last page's `next_page`.
@@ -1288,6 +1288,84 @@ fn a_parent_that_is_not_a_folder_is_refused_on_write() {
     assert_eq!(parent, PlaylistId::new(1));
     assert_eq!(db.dangling_references().count(), 0);
     assert_eq!(db.to_pdb(), Err(refused));
+}
+
+/// The present rows of table 19 in `pdb`, decoded.
+fn info_rows(pdb: &Pdb) -> Vec<DatabaseInfoRow> {
+    pdb.table_pages(ExportTable::History)
+        .flat_map(|page| page.rows())
+        .map(|raw| DatabaseInfoRow::decode(&raw).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_new_database_has_no_creation_date() {
+    let mut db = Database::new();
+    assert_eq!(db.creation_date(), None);
+    db.set_creation_date(Some("2026-11-19"));
+    assert_eq!(db.creation_date(), Some("2026-11-19"));
+    db.set_creation_date(None);
+    assert_eq!(db, Database::new());
+}
+
+#[test]
+fn a_database_without_a_creation_date_writes_table_19_empty() {
+    let pdb = built().to_pdb().unwrap();
+    assert_eq!(
+        pdb.table_pages(ExportTable::History).count(),
+        1,
+        "index page only"
+    );
+    assert!(info_rows(&pdb).is_empty());
+}
+
+#[test]
+fn a_creation_date_writes_one_table_19_row_with_the_track_count() {
+    let mut db = built();
+    db.set_creation_date(Some("2026-11-19"));
+    let pdb = db.to_pdb().unwrap();
+    let expected = DatabaseInfoRow::new(2, "2026-11-19");
+    assert_eq!(info_rows(&pdb), [expected]);
+    let page = pdb
+        .table_pages(ExportTable::History)
+        .nth(1)
+        .expect("a data page");
+    assert_eq!(page.page_index(), 2 * 19 + 2);
+    assert_eq!(written_and_loaded(&db), db);
+}
+
+#[test]
+fn from_pdb_reads_the_creation_date_of_the_present_table_19_row() {
+    let info = |count, date| ExportRow::DatabaseInfo(DatabaseInfoRow::new(count, date));
+    let db = load(&[(ExportTable::History, vec![info(827, "2025-09-18")])]);
+    assert_eq!(db.creation_date(), Some("2025-09-18"));
+    // A deleted earlier version is ignored.
+    let older = info(0, "2000-01-01").encode().unwrap();
+    let mut heap = older.clone();
+    heap.resize(40, 0);
+    heap.extend(info(6, "2026-11-19").encode().unwrap());
+    let bytes = file(
+        &[[19, EMPTY, 1, 1]],
+        &[data_page(1, 19, EMPTY, &heap, &[(0, false), (40, true)])],
+    );
+    let db = Database::from_pdb(&Pdb::from_bytes(&bytes).unwrap()).unwrap();
+    assert_eq!(db.creation_date(), Some("2026-11-19"));
+    assert_eq!(load(&[]).creation_date(), None);
+}
+
+#[test]
+fn an_unreadable_table_19_row_loads_as_no_creation_date() {
+    // A row cut off after its date, and one with a wrong string offset.
+    let mut wrong_offset = DatabaseInfoRow::new(6, "2026-11-19").encode().unwrap();
+    wrong_offset[23] = 0x1a;
+    for heap in [vec![0x80, 0x02, 0, 0, 6, 0, 0, 0, 0, 0], wrong_offset] {
+        let bytes = file(
+            &[[19, EMPTY, 1, 1]],
+            &[data_page(1, 19, EMPTY, &heap, &[(0, true)])],
+        );
+        let db = Database::from_pdb(&Pdb::from_bytes(&bytes).unwrap()).unwrap();
+        assert_eq!(db.creation_date(), None);
+    }
 }
 
 #[test]
