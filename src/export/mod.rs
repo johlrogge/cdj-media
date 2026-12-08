@@ -238,11 +238,14 @@ pub struct ExportBuilder {
 
 impl ExportBuilder {
     /// A builder with no tracks and no playlists. `date` is the date added and analysis
-    /// date of every track that doesn't give its own; the library reads no clock.
+    /// date of every track that doesn't give its own, and the database's creation date,
+    /// which gives every `export.pdb` its table 19 row (ADR-022); the library reads no clock.
     pub fn new(date: ExportDate) -> Self {
+        let mut database = Database::new();
+        database.set_creation_date(Some(&date.to_string()));
         Self {
             date,
-            database: Database::new(),
+            database,
             paths: ContentPathAllocator::new(),
             anlz_numbers: BTreeMap::new(),
             files: BTreeMap::new(),

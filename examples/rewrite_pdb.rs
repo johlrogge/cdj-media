@@ -205,7 +205,8 @@ mod tests {
     }
 
     /// The fresh rekordbox export, rewritten: an equal database, and the file header's
-    /// `unknown2` is 5, as in a fresh export.
+    /// `unknown2` is 5, as in a fresh export. 41 pages: page 40 is table 19's data page,
+    /// with the database info row the fresh export's creation date gives (ADR-022).
     #[test]
     fn rewriting_the_fresh_export_gives_an_equal_database() {
         let Some(input) = common::local_fixture(FRESH) else {
@@ -221,8 +222,8 @@ mod tests {
             playlists: 1,
             entries: 6,
             pages_in: 51,
-            pages_out: 40,
-            bytes_out: 40 * 4096,
+            pages_out: 41,
+            bytes_out: 41 * 4096,
         };
         assert_eq!(out.summary, pinned);
     }

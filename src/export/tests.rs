@@ -43,8 +43,30 @@ fn an_empty_builder_gives_an_export_pdb_of_an_empty_database() {
     let export = ExportBuilder::new(date()).build().unwrap();
     let paths: Vec<&str> = export.files().map(|(p, _)| p.as_str()).collect();
     assert_eq!(paths, [EXPORT_PDB]);
-    assert_eq!(database(&export), Database::new());
+    // Empty but for the creation date, the builder's date (ADR-022).
+    let mut empty = Database::new();
+    empty.set_creation_date(Some("2026-11-19"));
+    assert_eq!(database(&export), empty);
     assert_eq!(export.audio_destinations().count(), 0);
+}
+
+/// Every export has the table 19 row (ADR-022): the export's track count and the builder's
+/// date, which the CDJ-2000NXS needs for its INFO screen.
+#[test]
+fn the_export_pdb_has_the_database_info_row() {
+    let mut builder = ExportBuilder::new(date());
+    builder.add_track(track("A", "B", "1.aiff")).unwrap();
+    builder.add_track(track("A", "B", "2.aiff")).unwrap();
+    let export = builder.build().unwrap();
+    let bytes = export.file(&export_pdb_path()).unwrap();
+    let pdb = Pdb::from_bytes(bytes).unwrap();
+    let rows: Vec<crate::pdb::DatabaseInfo> = pdb
+        .table_pages(crate::pdb::ExportTable::History)
+        .flat_map(|page| page.rows())
+        .map(|raw| crate::pdb::DatabaseInfo::decode(&raw).unwrap())
+        .collect();
+    assert_eq!(rows, [crate::pdb::DatabaseInfo::new(2, "2026-11-19")]);
+    assert_eq!(database(&export).creation_date(), Some("2026-11-19"));
 }
 
 #[test]

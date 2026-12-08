@@ -692,6 +692,46 @@ fn real_stick_artist_and_album_rows_are_near() {
     );
 }
 
+/// The present table 19 row of each fixture decodes as the database info (ADR-022): the
+/// track count and the creation date, rekordbox's `"1000"` and empty string, and it
+/// re-encodes to exactly its bytes, which are zero up to 40 bytes. Prints counts and dates
+/// only.
+#[test]
+fn table_19_rows_decode_as_database_info() {
+    let fixtures = [
+        ("real-stick", 827, "2025-09-18"),
+        ("rekordbox-hw1", 6, "2026-11-19"),
+    ];
+    for (fixture, count, date) in fixtures {
+        let Some(path) = common::local_fixture(&format!("{fixture}/PIONEER/rekordbox/export.pdb"))
+        else {
+            continue;
+        };
+        let pdb = Pdb::from_bytes(&std::fs::read(path).unwrap()).unwrap();
+        let rows = rows(&pdb, ExportTable::History);
+        let [(_, raw, ExportRow::DatabaseInfo(info))] = &rows[..] else {
+            panic!(
+                "{fixture}: one present database info row, got {}",
+                rows.len()
+            );
+        };
+        eprintln!(
+            "{fixture} table 19: track count {}, date {}, index_shift {:#x}",
+            info.track_count(),
+            info.date().as_str(),
+            info.index_shift()
+        );
+        assert_eq!((info.track_count(), info.date().as_str()), (count, date));
+        assert_eq!(info.subtype(), 0x280, "{fixture}");
+        assert_eq!(info.unknown1(), 0, "{fixture}");
+        assert_eq!(info.unknown2().as_str(), "1000", "{fixture}");
+        assert_eq!(info.unknown3().as_str(), "", "{fixture}");
+        let encoded = info.encode().unwrap();
+        assert_eq!(&raw.bytes()[..encoded.len()], &encoded[..], "{fixture}");
+        assert!(raw.bytes()[encoded.len()..40].iter().all(|&b| b == 0));
+    }
+}
+
 /// Distribution of one field's values.
 #[derive(Default)]
 struct Histogram(BTreeMap<String, usize>);

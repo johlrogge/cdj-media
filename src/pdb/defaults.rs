@@ -97,6 +97,20 @@ pub(crate) const COLOR_UNKNOWN1: u32 = 0;
 /// `real_stick_row_defaults_are_modal`.
 pub(crate) const COLOR_UNKNOWN3: u8 = 0;
 
+/// Database info `subtype` (offset 0, table 19): 0x0280 in all 7 row versions of the fresh
+/// export and the present row of the real stick (ADR-022).
+pub(crate) const DATABASE_INFO_SUBTYPE: u16 = 0x0280;
+
+/// Database info `unknown1` (offset 8, table 19): 0 on both fixtures (ADR-022).
+pub(crate) const DATABASE_INFO_UNKNOWN1: u32 = 0;
+
+/// Database info second string (table 19): `"1000"` on both fixtures, meaning unknown
+/// (ADR-022).
+pub(crate) const DATABASE_INFO_UNKNOWN2: &str = "1000";
+
+/// Database info third string (table 19): empty on both fixtures (ADR-022).
+pub(crate) const DATABASE_INFO_UNKNOWN3: &str = "";
+
 /// Playlist tree `unknown` (offset 4): 0 in all 32 rows of the real stick and the one row of
 /// the fresh export. Checked by `writer::local::real_playlist_rows_round_trip`.
 pub(crate) const PLAYLIST_UNKNOWN: u32 = 0;

@@ -452,6 +452,13 @@ old stick too. Checked by `src/pdb/writer/local_fresh.rs` (pages) and
   0 to 6 rising with each version, 4 zero bytes, then a 10-character date-shaped string, two
   bytes 0x19 0x1e (offsets of the next two strings), a 4-digit string and an empty string.
   The versions are equal from byte 8 on.
+  - **Corrected 2026-12-08 (ADR-022):** the u32 is the **track count**. It's 6 here, and
+    827 (0x33b) on the old stick, where the row before it holds 826. The date is the day the
+    database was created: the export date here, and the day the old stick's `rekordbox/`
+    folder was made. `"1000"` is the same on both sticks. The table is a database-info
+    row, not history.
+  - **The CDJ-2000NXS needs it:** without the present row, INFO is empty for every track,
+    and without a table 19 data page, artwork doesn't show either (`docs/hardware/info.md`).
 - **Against `write_pdb`** from the export's own typed rows (playlist rows included, since
   slice 7e2): ours has 40 pages, `next_unused_page` 53, `sequence` 14 and `unknown2` 5.
   25 pages are identical (the empty index pages, those of the playlist tables and tables 17

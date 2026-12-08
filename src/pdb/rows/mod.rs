@@ -1,8 +1,9 @@
-//! Typed rows of the `export.pdb` track table, the small tables and the playlist tables
-//! (ADR-005, ADR-006, ADR-007).
+//! Typed rows of the `export.pdb` track table, the small tables, the playlist tables and
+//! table 19's database info (ADR-005, ADR-006, ADR-007, ADR-022).
 
 mod album;
 mod artist;
+mod info;
 mod inline;
 mod playlist;
 mod tail;
@@ -10,6 +11,7 @@ mod track;
 
 pub use album::Album;
 pub use artist::Artist;
+pub use info::DatabaseInfo;
 pub use inline::{Artwork, Color, Genre, Key, Label};
 pub use playlist::{PlaylistEntry, PlaylistNode};
 pub use track::{FileType, OtherFileType, Track, TrackFields, TrackString};
@@ -17,6 +19,9 @@ pub use track::{FileType, OtherFileType, Track, TrackFields, TrackString};
 use super::{ExportTable, RawRow};
 use crate::error::{DecodeError, EncodeError};
 use tail::{Layout, NameTail, TailContexts, read_id};
+
+/// The heap bytes of a database info row: rekordbox's rows lie 40 bytes apart (ADR-022).
+const DATABASE_INFO_LEN: usize = 40;
 
 /// A typed row of the track table, one of the small `export.pdb` tables or a playlist
 /// table.
@@ -46,11 +51,13 @@ pub enum ExportRow {
     PlaylistNode(PlaylistNode),
     /// A row of [`ExportTable::PlaylistEntries`].
     PlaylistEntry(PlaylistEntry),
+    /// A row of [`ExportTable::History`] (table 19), the database info (ADR-022).
+    DatabaseInfo(DatabaseInfo),
 }
 
 impl ExportRow {
     /// Decodes `row` as a row of `table`; `None` for tables whose rows are not typed yet
-    /// (history, columns and the unnamed tables).
+    /// (history playlists and entries, columns and the unnamed tables).
     ///
     /// # Errors
     ///
@@ -67,10 +74,10 @@ impl ExportRow {
             ExportTable::Artwork => Self::Artwork(Artwork::decode(row)?),
             ExportTable::PlaylistTree => Self::PlaylistNode(PlaylistNode::decode(row)?),
             ExportTable::PlaylistEntries => Self::PlaylistEntry(PlaylistEntry::decode(row)?),
+            ExportTable::History => Self::DatabaseInfo(DatabaseInfo::decode(row)?),
             ExportTable::HistoryPlaylists
             | ExportTable::HistoryEntries
             | ExportTable::Columns
-            | ExportTable::History
             | ExportTable::Unknown(_) => return Ok(None),
         }))
     }
@@ -92,6 +99,7 @@ impl ExportRow {
             Self::Artwork(row) => row.encode(),
             Self::PlaylistNode(row) => row.encode(),
             Self::PlaylistEntry(row) => row.encode(),
+            Self::DatabaseInfo(row) => row.encode(),
         }
     }
 
@@ -108,15 +116,18 @@ impl ExportRow {
             Self::Artwork(_) => ExportTable::Artwork,
             Self::PlaylistNode(_) => ExportTable::PlaylistTree,
             Self::PlaylistEntry(_) => ExportTable::PlaylistEntries,
+            Self::DatabaseInfo(_) => ExportTable::History,
         }
     }
 
-    /// The row's `index_shift`, for the rows that have one: tracks, artists and albums.
+    /// The row's `index_shift`, for the rows that have one: tracks, artists, albums and the
+    /// database info.
     pub(crate) fn index_shift(&self) -> Option<u16> {
         match self {
             Self::Track(row) => Some(row.index_shift()),
             Self::Artist(row) => Some(row.index_shift()),
             Self::Album(row) => Some(row.index_shift()),
+            Self::DatabaseInfo(row) => Some(row.index_shift()),
             Self::Genre(_)
             | Self::Label(_)
             | Self::Key(_)
@@ -134,6 +145,7 @@ impl ExportRow {
             Self::Track(row) => Self::Track(row.with_index_shift(index_shift)),
             Self::Artist(row) => Self::Artist(row.with_index_shift(index_shift)),
             Self::Album(row) => Self::Album(row.with_index_shift(index_shift)),
+            Self::DatabaseInfo(row) => Self::DatabaseInfo(row.with_index_shift(index_shift)),
             Self::Genre(_)
             | Self::Label(_)
             | Self::Key(_)
@@ -153,6 +165,9 @@ impl ExportRow {
     ///   to a multiple of 4, plus 4.
     /// - Track rows: the length the row would have if every string started at a multiple of
     ///   4, rounded up to a multiple of 4, plus 4.
+    /// - Database info rows: 40 bytes, as rekordbox's 7 row versions lie in the fresh
+    ///   export's table 19 page (ADR-022). All of them hold a 10-character date; a longer
+    ///   row takes its length rounded up to a multiple of 4.
     ///
     /// A row whose gap bytes make it longer than that (rekordbox never writes one) is sized
     /// by its own length instead, so it never overlaps the next row. The rules hold between
@@ -177,6 +192,7 @@ impl ExportRow {
             | Self::Artwork(_)
             | Self::PlaylistNode(_)
             | Self::PlaylistEntry(_) => (len, 0),
+            Self::DatabaseInfo(_) => (DATABASE_INFO_LEN, 0),
         };
         sized
             .max(len)
@@ -273,7 +289,27 @@ mod tests {
                     PlaylistId::new(9).unwrap(),
                 )),
             ),
+            (
+                ExportTable::History,
+                ExportRow::DatabaseInfo(DatabaseInfo::new(6, "2026-11-19")),
+            ),
         ]
+    }
+
+    #[test]
+    fn a_database_info_row_takes_40_bytes() {
+        // rekordbox's rows lie 40 bytes apart: 31 bytes of row and 9 of padding.
+        let row = ExportRow::DatabaseInfo(DatabaseInfo::new(6, "2026-11-19"));
+        assert_eq!(footprint(row), (31, 40));
+        let row = ExportRow::DatabaseInfo(DatabaseInfo::new(6, &"x".repeat(20)));
+        assert_eq!(footprint(row), (41, 44));
+    }
+
+    #[test]
+    fn a_database_info_row_has_an_index_shift() {
+        let row = ExportRow::DatabaseInfo(DatabaseInfo::new(6, "2026-11-19"));
+        assert_eq!(row.index_shift(), Some(0));
+        assert_eq!(row.with_index_shift(0xc0).index_shift(), Some(0xc0));
     }
 
     #[test]
@@ -384,7 +420,6 @@ mod tests {
             ExportTable::HistoryPlaylists,
             ExportTable::HistoryEntries,
             ExportTable::Columns,
-            ExportTable::History,
             ExportTable::from_u32(9),
             ExportTable::from_u32(17),
         ] {
@@ -406,7 +441,8 @@ mod tests {
 
         use super::*;
 
-        const TABLES: [ExportTable; 10] = [
+        const TABLES: [ExportTable; 11] = [
+            ExportTable::History,
             ExportTable::Tracks,
             ExportTable::Genres,
             ExportTable::Artists,
@@ -523,6 +559,17 @@ mod tests {
                         PlaylistId::new(playlist).unwrap()
                     ))
                 )),
+                // Dates short enough for the offset bytes.
+                (
+                    any::<(u32, u16)>(),
+                    prop_oneof!["[ -~]{0,120}", "\\PC{0,40}"]
+                )
+                    .prop_map(|((count, shift), date)| (
+                        ExportTable::History,
+                        ExportRow::DatabaseInfo(
+                            DatabaseInfo::new(count, &date).with_index_shift(shift)
+                        )
+                    )),
             ]
         }
 

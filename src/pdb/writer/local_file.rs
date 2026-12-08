@@ -249,15 +249,17 @@ fn real_rows_survive_a_fresh_file() {
         return;
     };
     let len_page = pdb.len_page() as usize;
-    let rows: Vec<ExportRow> = TYPED
-        .iter()
-        .flat_map(|&table| rows_of(&pdb, table))
+    // The database info row of table 19 too, which `Database` reads (ADR-022).
+    let tables = TYPED.into_iter().chain([ExportTable::History]);
+    let rows: Vec<ExportRow> = tables
+        .clone()
+        .flat_map(|table| rows_of(&pdb, table))
         .collect();
     let bytes = write_pdb(len_page, rows).unwrap().to_bytes().unwrap();
     let fresh = Pdb::from_bytes(&bytes).expect("the fresh file decodes");
     let mut failures = Vec::new();
     eprintln!("fresh file: rows, data pages against the real ones:");
-    for table in TYPED {
+    for table in tables {
         let (real, written) = (rows_of(&pdb, table), rows_of(&fresh, table));
         let pages = |file: &Pdb| file.table_pages(table).count() - 1;
         eprintln!(
