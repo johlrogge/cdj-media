@@ -17,7 +17,9 @@
 //! - its exact length, sample rate and depth from the AIFF header's `COMM` chunk, its
 //!   bitrate as rekordbox computes it (rate × depth × channels / 1000), and its size from
 //!   the file's metadata; no audio is decoded;
-//! - its grid and cues from the timeline (cue labels are dropped in Phase 1);
+//! - its grid and cues from the timeline (cue labels are dropped in Phase 1); when the
+//!   timeline's grid is null, its tempo from the XML's `AverageBpm` (none when that is
+//!   absent, empty or 0), so the row has a BPM but the player draws no grid;
 //! - [`Waveform::Flat`]; or with `--envelopes <dir>`, [`Waveform::Envelope`] of
 //!   `<dir>/<k>.waveform.json` for manifest line k (1-based), when that file exists. It is
 //!   MDMA's envelope JSON: its `peak` and its `low`, `mid` and `high` bands are taken, other
@@ -257,6 +259,21 @@ fn timeline_grid(timeline: &Value) -> Result<Grid, String> {
     })
 }
 
+/// A BPM as the XML writes it (`"126.00"`), in hundredths, rounded; `None` when empty or 0.
+fn parse_bpm(text: &str) -> Result<Option<Bpm>, String> {
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let bpm = text
+        .parse::<f64>()
+        .ok()
+        .filter(|bpm| bpm.is_finite() && (0.0..10_000.0).contains(bpm))
+        .ok_or("AverageBpm is not a BPM below 10,000")?;
+    // 0 <= bpm < 10,000, so the rounded centi-BPM fit a u32.
+    let centi = (bpm * 100.0).round() as u32;
+    Ok((centi != 0).then(|| Bpm::from_centi(centi)))
+}
+
 /// A time in seconds, as the XML writes it (`"225.013"`), in whole milliseconds.
 fn seconds_to_ms(text: &str) -> Option<Millis> {
     let seconds: f64 = text.parse().ok()?;
@@ -362,6 +379,8 @@ struct XmlTrack {
     colour: String,
     date_added: String,
     tonality: Option<String>,
+    /// `AverageBpm`; `None` when absent, empty or 0.
+    average_bpm: Option<Bpm>,
     location: String,
     marks: Vec<PositionMark>,
 }
@@ -446,6 +465,8 @@ fn parse_xml(text: &str) -> Result<Library, String> {
                 .attribute("Tonality")
                 .filter(|t| !t.is_empty())
                 .map(str::to_owned),
+            average_bpm: parse_bpm(track.attribute("AverageBpm").unwrap_or_default())
+                .map_err(|e| fail(&e))?,
             location: text("Location"),
             marks,
         });
@@ -716,6 +737,13 @@ fn new_track(
         date => Some(parse_date(date).ok_or("DateAdded is not a YYYY-MM-DD date")?),
     };
     let cues = timeline_cues(timeline)?;
+    let grid = timeline_grid(timeline)?;
+    // The timeline holds no tempo outside its grid; without a grid the XML's AverageBpm
+    // gives the row a BPM. With one, the grid's tempo is the row's.
+    let tempo = match grid {
+        Grid::None => xml.average_bpm,
+        _ => None,
+    };
     Ok(NewTrack {
         title: xml.name.clone(),
         artist: xml.artist.clone(),
@@ -736,7 +764,8 @@ fn new_track(
         sample_depth: aiff.depth,
         // rekordbox's formula, not the XML's BitRate (see docs/format-notes.md).
         bitrate: aiff.bitrate_kbps(),
-        grid: timeline_grid(timeline)?,
+        grid,
+        tempo,
         hot_cues: cues.hot,
         memory_cues: cues.memory,
         waveform: envelope.map_or(Waveform::Flat, Waveform::Envelope),
@@ -1035,14 +1064,30 @@ mod tests {
                 num,
             });
         assert_eq!(one.marks, marks);
+        assert_eq!(one.average_bpm, Some(Bpm::from_centi(8_000)));
         let two = &library.tracks[1];
         assert_eq!((two.year, two.tonality.as_deref()), (0, None));
+        assert_eq!(two.average_bpm, None);
         assert!(two.marks.is_empty());
         let pl = XmlPlaylist {
             name: "pl".into(),
             keys: vec!["2".into(), "1".into()],
         };
         assert_eq!(library.playlists, [pl]);
+    }
+
+    /// `AverageBpm` in centi-BPM, rounded; none when absent, empty or 0.
+    #[test]
+    fn an_average_bpm_reads_as_centi_bpm() {
+        let centi = |c| Ok(Some(Bpm::from_centi(c)));
+        assert_eq!(parse_bpm("126.00"), centi(12_600));
+        assert_eq!(parse_bpm("123.456"), centi(12_346));
+        assert_eq!(parse_bpm("80"), centi(8_000));
+        assert_eq!(parse_bpm(""), Ok(None));
+        assert_eq!(parse_bpm("0.00"), Ok(None));
+        for bad in ["fast", "-1", "NaN", "inf", "10000"] {
+            assert!(parse_bpm(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -1438,6 +1483,31 @@ mod tests {
         )
         .unwrap();
         assert_eq!((two.key.as_str(), two.year, two.date_added), ("", 0, None));
+    }
+
+    /// Without a timeline grid, the track's tempo is the XML's `AverageBpm`; with one, the
+    /// grid's tempo is the row's and `AverageBpm` (80 against the grid's 120) is not passed.
+    #[test]
+    fn a_track_without_a_grid_takes_the_xml_average_bpm() {
+        let library = parse_xml(XML).unwrap();
+        let aiff = AiffInfo {
+            channels: 2,
+            frames: 441_000,
+            sample_rate: 44_100,
+            depth: 24,
+        };
+        let gridless: Value =
+            serde_json::from_str(r#"{"duration_ms":10000,"cues":[],"grid":null}"#).unwrap();
+        let make = |xml: &XmlTrack, timeline: &Value| {
+            new_track(xml, aiff, 100, "a.aiff", timeline, None, None).unwrap()
+        };
+        let one = make(&library.tracks[0], &gridless);
+        assert_eq!(
+            (one.grid, one.tempo),
+            (Grid::None, Some(Bpm::from_centi(8_000)))
+        );
+        assert_eq!(make(&library.tracks[1], &gridless).tempo, None);
+        assert_eq!(make(&library.tracks[0], &sample_timeline()).tempo, None);
     }
 
     #[test]

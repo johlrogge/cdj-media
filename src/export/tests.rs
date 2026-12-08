@@ -726,6 +726,76 @@ fn a_constant_grid_without_beats_keeps_its_tempo() {
     assert_eq!(db.track(id).unwrap().tempo(), Bpm::from_centi(12_800));
 }
 
+/// The row tempo and the number of `.DAT` beats of one track added with `grid` and `tempo`.
+fn tempo_and_beats(grid: Grid, tempo: Option<Bpm>) -> (Bpm, Option<usize>) {
+    let mut builder = ExportBuilder::new(date());
+    let id = builder
+        .add_track(NewTrack {
+            grid,
+            tempo,
+            ..track("A", "B", "c.aiff")
+        })
+        .unwrap();
+    let export = builder.build().unwrap();
+    let beats = dat(&export, id).beat_grid().map(|g| g.beats().len());
+    (database(&export).track(id).unwrap().tempo(), beats)
+}
+
+/// Without a grid, the row's tempo is the track's own, and the `.DAT`'s PQTZ stays empty
+/// (issue #6).
+#[test]
+fn without_a_grid_the_row_tempo_is_the_tracks_tempo() {
+    let tempo = Some(Bpm::from_centi(12_600));
+    assert_eq!(
+        tempo_and_beats(Grid::None, tempo),
+        (Bpm::from_centi(12_600), Some(0))
+    );
+}
+
+#[test]
+fn without_a_grid_or_a_tempo_the_row_tempo_is_zero() {
+    assert_eq!(
+        tempo_and_beats(Grid::None, None),
+        (Bpm::from_centi(0), Some(0))
+    );
+}
+
+/// A grid's tempo wins over the track's own (issue #6).
+#[test]
+fn a_grids_tempo_wins_over_the_tracks_tempo() {
+    let tempo = Some(Bpm::from_centi(12_600));
+    let constant = Grid::Constant {
+        first_beat: Millis::new(0),
+        tempo: Bpm::from_centi(12_800),
+    };
+    assert_eq!(tempo_and_beats(constant, tempo).0, Bpm::from_centi(12_800));
+    let beat = Beat::new(BeatInBar::One, Bpm::from_centi(12_750), Millis::new(0));
+    let beats = Grid::Beats(BeatGrid::new(vec![beat]));
+    assert_eq!(
+        tempo_and_beats(beats, tempo),
+        (Bpm::from_centi(12_750), Some(1))
+    );
+}
+
+/// A tempo of 0 is refused, with or without a grid: it's no tempo, which is `None`.
+#[test]
+fn a_tempo_of_zero_is_refused() {
+    let tempo = Some(Bpm::from_centi(0));
+    assert_refused(NewTrack { tempo, ..bad() }, "tempo");
+    let grid = Grid::Constant {
+        first_beat: Millis::new(0),
+        tempo: Bpm::from_centi(12_800),
+    };
+    assert_refused(
+        NewTrack {
+            grid,
+            tempo,
+            ..bad()
+        },
+        "tempo",
+    );
+}
+
 /// The start of a JPEG file: SOI, then an APP0 marker.
 const JPEG: [u8; 6] = [0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10];
 
