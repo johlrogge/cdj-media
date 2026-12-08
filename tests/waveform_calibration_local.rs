@@ -1,26 +1,110 @@
 //! Calibration of the envelope mapping (ADR-021) against rekordbox: maps MDMA's envelopes of
-//! the hw1 tracks with the library's `from_envelope` functions and compares the result with
-//! rekordbox's own PWV3, PWAV and PWV2 of the same audio. Skips itself when the fixtures are
-//! missing. Prints counts and metrics only, never names.
+//! tracks with the library's `from_envelope` functions and compares the result with
+//! rekordbox's own PWV3, PWAV and PWV2 of the same audio, over several fixture sets. Skips a
+//! set whose fixtures are missing. Prints counts and metrics only, never names.
 
 mod common;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use cdj_media::anlz::{
     AnlzFile, Bands, Envelope, TinyWaveformPreview, WaveformDetail, WaveformPreview,
 };
 
-/// One hw1 track: MDMA's envelope and rekordbox's waveforms of the same audio.
+/// The compared quantities, in the order of [`metrics`]' pairs of old and new metrics.
+const QUANTITIES: [&str; 7] = [
+    "PWV3 height",
+    "PWV3 whiteness",
+    "PWAV height",
+    "PWAV whiteness",
+    "PWV2 height",
+    "PWAV h, no bands",
+    "PWV2 h, no bands",
+];
+
+/// One fixture set: MDMA's envelopes of some tracks, a rekordbox export holding (some of)
+/// the same audio, how many tracks pair after deduplication against the earlier sets, and
+/// the largest MAE of each of [`QUANTITIES`], just past the achieved values.
+struct Set {
+    name: &'static str,
+    envelopes: &'static str,
+    anlz: &'static str,
+    pairs: usize,
+    mae_bounds: [f64; 7],
+}
+
+/// The fixture sets, in deduplication order: a track already paired in an earlier set is
+/// dropped from a later one.
+const SETS: [Set; 4] = [
+    Set {
+        name: "hw1",
+        envelopes: "mdma-export/envelopes",
+        anlz: "rekordbox-hw1/PIONEER/USBANLZ",
+        pairs: 5,
+        mae_bounds: [1.55, 0.57, 1.68, 1.26, 1.16, 3.07, 1.64],
+    },
+    Set {
+        name: "ronas",
+        envelopes: "ronas-envelopes",
+        anlz: "rekordbox-ronas/PIONEER/USBANLZ",
+        pairs: 4,
+        mae_bounds: [1.34, 0.61, 3.16, 1.43, 1.81, 3.55, 1.98],
+    },
+    Set {
+        name: "calib",
+        envelopes: "calib-envelopes",
+        anlz: "rekordbox-calib/PIONEER/USBANLZ",
+        pairs: 15,
+        mae_bounds: [1.68, 0.63, 2.24, 1.11, 1.69, 3.41, 2.25],
+    },
+    Set {
+        name: "november-vibe",
+        envelopes: "november-vibe-envelopes",
+        anlz: "real-stick/PIONEER/USBANLZ",
+        pairs: 61,
+        mae_bounds: [1.90, 0.60, 1.79, 0.99, 1.11, 3.41, 1.68],
+    },
+];
+
+/// Bounds over all sets' tracks, `(largest MAE, smallest exact %, smallest within ±1 %)` for
+/// each of [`QUANTITIES`], just past the achieved values; asserted when every set is present.
+const OVERALL_BOUNDS: [(f64, f64, f64); 7] = [
+    (1.82, 29.5, 55.1),
+    (0.60, 51.3, 90.5),
+    (1.93, 23.8, 54.0),
+    (1.05, 44.0, 66.7),
+    (1.25, 34.7, 71.4),
+    (3.40, 14.0, 30.7),
+    (1.80, 19.8, 53.8),
+];
+
+/// The smallest correlation between rekordbox's PWV3 heights and `28 · peak^2.5` for an
+/// envelope to pair with a rekordbox analysis.
+const MIN_CORRELATION: f64 = 0.9;
+
+/// The most entries of a track that [`correlation`] looks at.
+const CORRELATION_SAMPLES: usize = 3_000;
+
+/// MDMA's envelope of a track, with its audio hash.
+#[derive(Clone)]
+struct MdmaEnvelope {
+    audio_hash: String,
+    envelope: Envelope,
+}
+
+/// One track: MDMA's envelope and rekordbox's waveforms of the same audio.
 struct Pair {
+    audio_hash: String,
     envelope: Envelope,
     detail: WaveformDetail,
     preview: WaveformPreview,
     tiny: TinyWaveformPreview,
 }
 
-/// The `ANLZ0000.DAT` files under `dir`, sorted.
-fn dat_files(dir: &Path) -> Vec<PathBuf> {
+/// The `ANLZ0000.EXT` files under `dir` that have an `ANLZ0000.DAT` beside them, sorted.
+fn ext_files(dir: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut pending = vec![dir.to_path_buf()];
     while let Some(dir) = pending.pop() {
@@ -28,7 +112,9 @@ fn dat_files(dir: &Path) -> Vec<PathBuf> {
             let path = entry.expect("directory entry").path();
             if path.is_dir() {
                 pending.push(path);
-            } else if path.file_name().is_some_and(|n| n == "ANLZ0000.DAT") {
+            } else if path.file_name().is_some_and(|n| n == "ANLZ0000.EXT")
+                && path.with_extension("DAT").is_file()
+            {
                 found.push(path);
             }
         }
@@ -47,8 +133,8 @@ fn values(json: &serde_json::Value, key: &str) -> Vec<f32> {
         .collect()
 }
 
-/// Every MDMA envelope under `dir`, with its bands.
-fn envelopes(dir: &Path) -> Vec<Envelope> {
+/// Every MDMA envelope under `dir`, with its bands, sorted by file name.
+fn envelopes(dir: &Path) -> Vec<MdmaEnvelope> {
     let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
         .expect("read envelopes")
         .map(|e| e.expect("entry").path())
@@ -66,31 +152,80 @@ fn envelopes(dir: &Path) -> Vec<Envelope> {
                 mid: values(&json, "mid"),
                 high: values(&json, "high"),
             };
-            Envelope::new(values(&json, "peak"), Some(bands)).expect("a valid envelope")
+            MdmaEnvelope {
+                audio_hash: json["audio_hash"].as_str().expect("audio_hash").to_owned(),
+                envelope: Envelope::new(values(&json, "peak"), Some(bands))
+                    .expect("a valid envelope"),
+            }
         })
         .collect()
 }
 
-/// The hw1 tracks, each matched with the one envelope as long as its PWV3, or `None` when a
-/// fixture is missing.
-fn pairs() -> Option<Vec<Pair>> {
-    let envelope_dir = common::local_fixture("mdma-export/envelopes")?;
-    let anlz_dir = common::local_fixture("rekordbox-hw1/PIONEER/USBANLZ")?;
-    let mut envelopes = envelopes(&envelope_dir);
+/// Pearson correlation between rekordbox's PWV3 `heights` and `28 · peak^2.5`, over their
+/// common length, sampling at most about [`CORRELATION_SAMPLES`] entries. NaN when either
+/// is constant or empty.
+fn correlation(heights: &[u8], peak: &[f32]) -> f64 {
+    let n = heights.len().min(peak.len());
+    let step = (n / CORRELATION_SAMPLES).max(1);
+    let (xs, ys): (Vec<f64>, Vec<f64>) = (0..n)
+        .step_by(step)
+        .map(|i| {
+            let y = 28.0 * f64::from(peak[i]).powf(2.5);
+            (f64::from(heights[i]), y)
+        })
+        .unzip();
+    let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+    let (mx, my) = (mean(&xs), mean(&ys));
+    let (mut sxy, mut sxx, mut syy) = (0.0, 0.0, 0.0);
+    for (x, y) in xs.iter().zip(&ys) {
+        let (dx, dy) = (x - mx, y - my);
+        sxy += dx * dy;
+        sxx += dx * dx;
+        syy += dy * dy;
+    }
+    sxy / (sxx * syy).sqrt()
+}
+
+/// The tracks of `set`, or `None` when a fixture is missing. Each rekordbox analysis pairs
+/// with the envelope, of a length within ±1 of its PWV3's, whose shape correlates best with
+/// its PWV3 heights, when that correlation is at least [`MIN_CORRELATION`] and the envelope
+/// isn't paired already.
+fn pairs(set: &Set) -> Option<Vec<Pair>> {
+    let envelope_dir = common::local_fixture(set.envelopes)?;
+    let anlz_dir = common::local_fixture(set.anlz)?;
+    let envelopes = envelopes(&envelope_dir);
+    let mut paired = vec![false; envelopes.len()];
     let mut out = Vec::new();
-    for dat_path in dat_files(&anlz_dir) {
-        let dat = AnlzFile::from_bytes(&std::fs::read(&dat_path).expect("read")).expect(".DAT");
-        let ext = std::fs::read(dat_path.with_extension("EXT")).expect("read .EXT");
-        let ext = AnlzFile::from_bytes(&ext).expect(".EXT");
-        let detail = ext.waveform_detail().expect("PWV3").clone();
-        let n = detail.data().len();
-        let matching: Vec<usize> = (0..envelopes.len())
-            .filter(|&i| envelopes[i].peak().len() == n)
-            .collect();
-        assert_eq!(matching.len(), 1, "one envelope of {n} entries");
+    for ext_path in ext_files(&anlz_dir) {
+        let ext = AnlzFile::from_bytes(&std::fs::read(&ext_path).expect("read")).expect(".EXT");
+        let Some(detail) = ext.waveform_detail() else {
+            continue;
+        };
+        let heights: Vec<u8> = detail.heights().collect();
+        let best = envelopes
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.envelope.peak().len().abs_diff(heights.len()) <= 1)
+            .map(|(i, e)| (i, correlation(&heights, e.envelope.peak())))
+            .filter(|(_, r)| !r.is_nan())
+            .max_by(|a, b| a.1.total_cmp(&b.1));
+        let Some((i, r)) = best else {
+            continue;
+        };
+        if r < MIN_CORRELATION || paired[i] {
+            continue;
+        }
+        paired[i] = true;
+        let dat_path = ext_path.with_extension("DAT");
+        let dat = AnlzFile::from_bytes(&std::fs::read(dat_path).expect("read")).expect(".DAT");
+        let MdmaEnvelope {
+            audio_hash,
+            envelope,
+        } = envelopes[i].clone();
         out.push(Pair {
-            envelope: envelopes.swap_remove(matching[0]),
-            detail,
+            audio_hash,
+            envelope,
+            detail: detail.clone(),
             preview: dat.waveform_preview().expect("PWAV").clone(),
             tiny: dat.tiny_waveform_preview().expect("PWV2").clone(),
         });
@@ -116,6 +251,13 @@ impl Metrics {
             self.exact += usize::from(d == 0);
             self.within_one += usize::from(d <= 1);
         }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        self.count += other.count;
+        self.abs_error += other.abs_error;
+        self.exact += other.exact;
+        self.within_one += other.within_one;
     }
 
     fn mae(&self) -> f64 {
@@ -169,7 +311,7 @@ mod old {
             .collect()
     }
 
-    // The hw1 tracks are all longer than 400 entries, so no window is empty.
+    // The paired tracks are all longer than 400 entries, so no window is empty.
     pub fn preview_heights(envelope: &Envelope, count: usize, max: u8) -> Vec<u8> {
         windows(envelope.peak().len(), count)
             .map(|w| height(max_peak(envelope, w), max))
@@ -183,27 +325,11 @@ mod old {
     }
 }
 
-/// One compared quantity: its name, the old and the library's metrics, and the library's
-/// bounds `(largest MAE, smallest exact %, smallest within ±1 %)`.
-struct Row {
-    name: &'static str,
-    old: Metrics,
-    new: Metrics,
-    bounds: (f64, f64, f64),
-}
-
-/// Acceptance test for the calibrated mapping (ADR-021): over the 6 hw1 tracks, each mapped
-/// quantity has a lower MAE than the provisional mapping and stays within bounds just past
-/// the calibrated values, so a regression fails. Prints counts and metrics only.
-#[test]
-fn mapped_waveforms_match_rekordboxs() {
-    let Some(pairs) = pairs() else {
-        return;
-    };
-    assert_eq!(pairs.len(), 6, "hw1 tracks matched with an envelope");
-
-    let mut m = [Metrics::default(); 14];
-    for p in &pairs {
+/// The old and the library's metrics of each of [`QUANTITIES`]: `[old, new]` per quantity.
+/// PWV3 is compared over the shorter of the two lengths, which differ by at most 1.
+fn metrics(pairs: &[Pair]) -> [[Metrics; 2]; 7] {
+    let mut m = [[Metrics::default(); 2]; 7];
+    for p in pairs {
         let e = &p.envelope;
         let flat = Envelope::new(e.peak().to_vec(), None).expect("valid");
         let detail = WaveformDetail::from_envelope(e);
@@ -213,104 +339,106 @@ fn mapped_waveforms_match_rekordboxs() {
         let flat_tiny = TinyWaveformPreview::from_envelope(&flat);
         let rb = (&p.detail, &p.preview, &p.tiny);
 
-        m[0].add(old::detail_heights(e).into_iter(), rb.0.heights());
-        m[1].add(detail.heights(), rb.0.heights());
-        m[2].add(old::detail_whitenesses(e).into_iter(), rb.0.whitenesses());
-        m[3].add(detail.whitenesses(), rb.0.whitenesses());
-        m[4].add(old::preview_heights(e, 400, 31).into_iter(), rb.1.heights());
-        m[5].add(preview.heights(), rb.1.heights());
-        m[6].add(old::preview_whitenesses(e).into_iter(), rb.1.whitenesses());
-        m[7].add(preview.whitenesses(), rb.1.whitenesses());
-        m[8].add(old::preview_heights(e, 100, 15).into_iter(), rb.2.heights());
-        m[9].add(tiny.heights(), rb.2.heights());
+        m[0][0].add(old::detail_heights(e).into_iter(), rb.0.heights());
+        m[0][1].add(detail.heights(), rb.0.heights());
+        m[1][0].add(old::detail_whitenesses(e).into_iter(), rb.0.whitenesses());
+        m[1][1].add(detail.whitenesses(), rb.0.whitenesses());
+        m[2][0].add(old::preview_heights(e, 400, 31).into_iter(), rb.1.heights());
+        m[2][1].add(preview.heights(), rb.1.heights());
+        m[3][0].add(old::preview_whitenesses(e).into_iter(), rb.1.whitenesses());
+        m[3][1].add(preview.whitenesses(), rb.1.whitenesses());
+        m[4][0].add(old::preview_heights(e, 100, 15).into_iter(), rb.2.heights());
+        m[4][1].add(tiny.heights(), rb.2.heights());
         // Without bands, the old mapping was the same.
-        m[10].add(old::preview_heights(e, 400, 31).into_iter(), rb.1.heights());
-        m[11].add(flat_preview.heights(), rb.1.heights());
-        m[12].add(old::preview_heights(e, 100, 15).into_iter(), rb.2.heights());
-        m[13].add(flat_tiny.heights(), rb.2.heights());
+        m[5][0].add(old::preview_heights(e, 400, 31).into_iter(), rb.1.heights());
+        m[5][1].add(flat_preview.heights(), rb.1.heights());
+        m[6][0].add(old::preview_heights(e, 100, 15).into_iter(), rb.2.heights());
+        m[6][1].add(flat_tiny.heights(), rb.2.heights());
     }
-    let rows = [
-        Row {
-            name: "PWV3 height",
-            old: m[0],
-            new: m[1],
-            bounds: (1.70, 32.5, 62.0),
-        },
-        Row {
-            name: "PWV3 whiteness",
-            old: m[2],
-            new: m[3],
-            bounds: (0.61, 50.8, 90.4),
-        },
-        Row {
-            name: "PWAV height",
-            old: m[4],
-            new: m[5],
-            bounds: (1.84, 21.0, 51.0),
-        },
-        Row {
-            name: "PWAV whiteness",
-            old: m[6],
-            new: m[7],
-            bounds: (1.20, 34.2, 55.3),
-        },
-        Row {
-            name: "PWV2 height",
-            old: m[8],
-            new: m[9],
-            bounds: (1.22, 27.0, 74.5),
-        },
-        Row {
-            name: "PWAV h, no bands",
-            old: m[10],
-            new: m[11],
-            bounds: (2.98, 17.5, 37.5),
-        },
-        Row {
-            name: "PWV2 h, no bands",
-            old: m[12],
-            new: m[13],
-            bounds: (1.72, 23.5, 55.0),
-        },
-    ];
+    m
+}
 
-    eprintln!(
-        "{} tracks; mapped against rekordbox, old -> calibrated:",
-        pairs.len()
-    );
-    for r in &rows {
+/// Prints `metrics` of `tracks` tracks under `label`: counts and metrics only.
+fn report(label: &str, tracks: usize, metrics: &[[Metrics; 2]; 7]) {
+    eprintln!("{label}: {tracks} tracks; mapped against rekordbox, old -> calibrated:");
+    for (name, [old, new]) in QUANTITIES.iter().zip(metrics) {
         eprintln!(
-            "  {:17} n {:6}  MAE {:.3} -> {:.3}  exact {:5.1}% -> {:5.1}%  within ±1 {:5.1}% -> {:5.1}%",
-            r.name,
-            r.new.count,
-            r.old.mae(),
-            r.new.mae(),
-            r.old.exact_pct(),
-            r.new.exact_pct(),
-            r.old.within_one_pct(),
-            r.new.within_one_pct()
+            "  {name:17} n {:7}  MAE {:.3} -> {:.3}  exact {:5.1}% -> {:5.1}%  within ±1 {:5.1}% -> {:5.1}%",
+            new.count,
+            old.mae(),
+            new.mae(),
+            old.exact_pct(),
+            new.exact_pct(),
+            old.within_one_pct(),
+            new.within_one_pct()
         );
     }
-    let failures: Vec<String> = rows
-        .iter()
-        .filter_map(|r| {
-            let (mae, exact, within) = r.bounds;
-            let ok = r.new.mae() < r.old.mae()
-                && r.new.mae() <= mae
-                && r.new.exact_pct() >= exact
-                && r.new.within_one_pct() >= within;
-            (!ok).then(|| {
-                format!(
-                    "{}: MAE {:.3} (old {:.3}, bound {mae}), exact {:.1}% (bound {exact}), \
-                     within ±1 {:.1}% (bound {within})",
-                    r.name,
-                    r.new.mae(),
-                    r.old.mae(),
-                    r.new.exact_pct(),
-                    r.new.within_one_pct(),
-                )
-            })
-        })
-        .collect();
+}
+
+/// Acceptance test for the calibrated mapping (ADR-021): over the tracks of each fixture set,
+/// MDMA's envelopes paired with rekordbox's analyses and deduplicated by audio hash, each
+/// mapped quantity stays within bounds just past the calibrated values, so a regression
+/// fails. Per-set bounds are asserted when that set and every earlier one are present (the
+/// deduplication depends on them); the overall bounds when every set is. Prints counts and
+/// metrics only.
+#[test]
+fn mapped_waveforms_match_rekordboxs() {
+    let start = Instant::now();
+    let mut seen = HashSet::new();
+    let mut overall = [[Metrics::default(); 2]; 7];
+    let mut tracks = 0;
+    let mut all_present = true;
+    let mut failures = Vec::new();
+    for set in &SETS {
+        let Some(mut pairs) = pairs(set) else {
+            all_present = false;
+            continue;
+        };
+        pairs.retain(|p| seen.insert(p.audio_hash.clone()));
+        let m = metrics(&pairs);
+        report(set.name, pairs.len(), &m);
+        tracks += pairs.len();
+        for (total, [old, new]) in overall.iter_mut().zip(&m) {
+            total[0].merge(old);
+            total[1].merge(new);
+        }
+        if !all_present {
+            continue;
+        }
+        assert_eq!(pairs.len(), set.pairs, "{} tracks paired", set.name);
+        for ((name, [_, new]), bound) in QUANTITIES.iter().zip(&m).zip(set.mae_bounds) {
+            if new.mae() > bound {
+                failures.push(format!(
+                    "{} {name}: MAE {:.3} (bound {bound})",
+                    set.name,
+                    new.mae()
+                ));
+            }
+        }
+    }
+    if tracks > 0 {
+        report("overall", tracks, &overall);
+    }
+    if all_present {
+        for ((name, [old, new]), (mae, exact, within)) in
+            QUANTITIES.iter().zip(&overall).zip(OVERALL_BOUNDS)
+        {
+            let ok = new.mae() < old.mae()
+                && new.mae() <= mae
+                && new.exact_pct() >= exact
+                && new.within_one_pct() >= within;
+            if !ok {
+                failures.push(format!(
+                    "overall {name}: MAE {:.3} (old {:.3}, bound {mae}), exact {:.1}% \
+                     (bound {exact}), within ±1 {:.1}% (bound {within})",
+                    new.mae(),
+                    old.mae(),
+                    new.exact_pct(),
+                    new.within_one_pct(),
+                ));
+            }
+        }
+    }
+    eprintln!("calibration took {:.1} s", start.elapsed().as_secs_f64());
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

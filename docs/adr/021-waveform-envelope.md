@@ -54,19 +54,23 @@ window's values. The parameters are named constants in `src/anlz/envelope.rs`.
   - Height = `round(1.35 · dB + 29.5)` of the window's **low band**, clamped to 2..=31.
     Without bands it is `round(2.15 · dB + 27)` of the window's peaks. A window of rms 0
     has the floor height 2.
-  - Whiteness is 5 below height 7 (quiet). Otherwise it is `round(1 + 2 · share)` of the
-    window's summed bands, so 1 to 3, or 2 without bands. Silence is therefore `0xa2`, which
-    is rekordbox's silent PWAV.
+  - Whiteness (**amended 2026-12-08, 0.1.2**, see "Recalibration on 85 tracks"): 5 below
+    height 5, 4 below height 11. Otherwise it is a step of the window's **high-band share**
+    `high / (low + mid + high)` of the summed bands: 0 below 0.08, 2 below 0.17, else 3.
+    Without bands it is 2 at height 11 or more. Silence is therefore still `0xa2`,
+    rekordbox's silent PWAV. (Before 0.1.2: 5 below height 7, otherwise
+    `round(1 + 2 · share)`.)
 - **PWV2** (100 columns): the same windows over 100 columns. Height =
-  `round(0.4 · dB + 16.5)` of the low band, or `round(0.55 · dB + 15.5)` of the peaks
+  `round(0.5 · dB + 17.5)` of the low band (0.1.2; before: `0.4 · dB + 16.5`), or `round(0.55 · dB + 15.5)` of the peaks
   without bands, clamped to 1..=15. Silence is 1, which is rekordbox's silent PWV2. It has
   no whiteness bits.
 - **Short tracks:** if a track has fewer entries than columns, empty windows take the
   previous column's value. Leading empty windows are byte 0, which affects only tracks
   under about 2.7 s.
 
-How rekordbox's values compare with the mapped ones over the 6 tracks
-(`tests/waveform_calibration_local.rs`, which asserts bounds just past these values):
+How rekordbox's values compared with the mapped ones over the original 6 tracks, at the
+first calibration (0.1.1). The test now asserts the 85-track bounds instead; see
+"Recalibration on 85 tracks":
 
 | quantity             | values  | MAE old → new | exact old → new | within ±1 old → new |
 |----------------------|---------|---------------|-----------------|---------------------|
@@ -90,6 +94,28 @@ What the measurements showed:
   The band share adds little (MAE 1.23 for quiet 5 / loud 2 alone). Its within ±1 is
   slightly below the old rule's.
 
+### Recalibration on 85 tracks (2026-12-08, 0.1.2)
+
+The 6-track fit was checked against 85 distinct tracks, deduplicated by MDMA's audio hash.
+Each MDMA envelope was paired with rekordbox's analysis of the same audio by PWV3 length
+(±1) and by shape (correlation ≥ 0.9 between rekordbox's PWV3 heights and `28 · peak^2.5`).
+The sets, all local fixtures:
+- hw1: 5 tracks;
+- ronas-set: 4;
+- cdj-media-calib (a partial rekordbox export): 15;
+- november-vibe against the long-lived stick: 61.
+
+Results, fitted on 4/5 of the tracks and tested on the held-out fifth, 5 folds:
+- **PWAV height:** the 6-track constants stay. Every fold's grid search chose 1.35 and 29.5;
+  MAE 1.92 over the 85 tracks (hw1 1.67, ronas 3.15, calib 2.23, november-vibe 1.79). Adding
+  mid, high, MDMA's `rms`, or per-track loudness to a robust linear model didn't beat it.
+- **PWAV whiteness:** for loud columns, rekordbox's whiteness follows the high-band share in
+  steps: share < 0.05 is whiteness 0 in 80% of columns, around 0.10–0.15 mostly 0 or 2, above
+  0.17 mostly 3. Quiet columns are 4 or 5, and 1 is rare. The old linear rule put 80% of
+  columns at 2 (rekordbox: 27% at 0, 20% at 2, 23% at 3). The step rule gives 13%, 39% and 28%,
+  with MAE 1.19 → 1.08 (cross-validated) and 1.04 fitted on all 85.
+- **PWV2 height:** `0.5 · dB + 17.5`, MAE 1.30 → 1.27.
+
 The mapping lives in `anlz` as pure functions from `Envelope` to the three waveform types,
 so the mapping can be tested without the builder.
 
@@ -109,10 +135,13 @@ so the mapping can be tested without the builder.
 
 ## Consequences
 
-- **Calibration:** done on the 6 hw1 tracks (see Mapping). 6 tracks are a small sample. A
-  wider set of envelopes, for example from the old stick's tracks, could refine the
-  constants, and `tests/waveform_calibration_local.rs` guards against regressions. The
-  bounds are just past the achieved values, so any change to a constant has to re-pin them.
+- **Calibration:** first done on the 6 hw1 tracks, then checked and refined on 85 tracks
+  (0.1.2). `tests/waveform_calibration_local.rs` pairs the four local fixture sets and asserts
+  per-set and overall bounds just past the achieved values: over the 85 tracks, MAE is 1.81
+  for PWV3 height, 0.60 for PWV3 whiteness, 1.92 for PWAV height, 1.04 for PWAV whiteness and
+  1.24 for PWV2 height. Any change to a constant has to re-pin them. On the 6 hw1 tracks alone
+  the 0.1.2 whiteness and PWV2 rules are slightly worse than the 0.1.1 rules; across all 85
+  they're better.
 - **Low band dependence:** the preview heights use the low band when bands are given.
   Without bands they fall back to the peaks, which fits rekordbox worse (see the table).
 - **Rounding:** `f32::round`, so halves round away from zero.
