@@ -13,6 +13,10 @@ use crate::error::EncodeError;
 /// A track's waveform envelope: 150 entries a second over the whole track, each a linear
 /// full-band peak from 0 to 1, with optional band peaks (ADR-021).
 ///
+/// Every peak, full-band and band, is of the mono sum `(L + R) / 2` of the track's channels
+/// over the entry's 1/150 s window, not of the louder channel: rekordbox's waveforms follow
+/// the mono sum, and the mapping is calibrated on it (since 0.2.0).
+///
 /// The crate analyses no audio: the caller supplies the envelope, whose length is
 /// [`WaveformDetail::entries_for`] the track's frames and sample rate. Every value is within 0..=1 and
 /// none is NaN, and the bands, if any, have one entry per peak: [`new`](Self::new) refuses
@@ -20,23 +24,24 @@ use crate::error::EncodeError;
 ///
 /// # Mapping
 ///
-/// The mapping onto Pioneer's bytes is calibrated against rekordbox's waveforms of 6 tracks
-/// and recalibrated on 85 (ADR-021). `share` is `(mid + high) / (low + mid + high)`, the
-/// high share is `high / (low + mid + high)`, and dB is `20 · log10` of the root mean square
-/// of a window's values.
+/// The mapping onto Pioneer's bytes is calibrated against rekordbox's waveforms of 92
+/// tracks, from mono-sum envelopes, 5-fold cross-validated (ADR-021). `share` is
+/// `(mid + high) / (low + mid + high)`, the high share is `high / (low + mid + high)`, and
+/// dB is `20 · log10` of the root mean square of a window's values.
 ///
 /// - **`PWV3`** ([`WaveformDetail::from_envelope`]): one column per entry, of height
-///   `round(28 · peak^2.5)`; its whiteness is `round(12.5 · share - 4.5)` within 0..=7 when
-///   bands are given, 7 (rekordbox's silence) when they sum to 0, and 5 without bands.
+///   `min(round(33 · peak^2.1), 31)`; its whiteness is `round(10 · share - 2.25)` within
+///   0..=7 when bands are given, 7 (rekordbox's silence) when they sum to 0, and 5 without
+///   bands.
 /// - **`PWAV`** ([`WaveformPreview::from_envelope`]): column `j` of 400 covers the entries
 ///   `[j·n/400, (j+1)·n/400)`, in integer arithmetic. Its height is
-///   `round(1.35 · dB + 29.5)` of the window's low band, or `round(2.15 · dB + 27)` of its
+///   `round(1.25 · dB + 29.5)` of the window's low band, or `round(1.85 · dB + 29)` of its
 ///   peaks without bands, within 2..=31. Its whiteness is 5 below height 5 and 4 below
 ///   height 11. Louder, it steps with the high share of the window's summed bands: 0 below
 ///   0.08, 2 below 0.17, else 3; or 2 without bands. Silence is `0xa2`, as rekordbox's.
 /// - **`PWV2`** ([`TinyWaveformPreview::from_envelope`]): the same windows over 100
-///   columns, of height `round(0.5 · dB + 17.5)` of the low band, or `round(0.55 · dB +
-///   15.5)` of the peaks without bands, within 1..=15, without whiteness.
+///   columns, of height `round(0.5 · dB + 17.5)` of the low band, or `round(0.75 · dB +
+///   18)` of the peaks without bands, within 1..=15, without whiteness.
 /// - **Short tracks**: a column whose window is empty, when the track has fewer entries
 ///   than columns, takes the previous column's byte, or 0 for the first. So the first
 ///   columns of a track shorter than 400 entries (2.67 s) are 0.
@@ -49,7 +54,8 @@ pub struct Envelope {
 /// No value of an [`Envelope`] is NaN, so its `PartialEq` is an equivalence.
 impl Eq for Envelope {}
 
-/// The band peaks of an [`Envelope`]: one linear 0..1 peak per entry in each band.
+/// The band peaks of an [`Envelope`]: one linear 0..1 peak per entry in each band, of the
+/// band-filtered mono sum `(L + R) / 2` over the entry's 1/150 s window.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Bands {
     /// Low band peaks.
@@ -61,7 +67,8 @@ pub struct Bands {
 }
 
 impl Envelope {
-    /// An envelope of the full-band peaks `peak` and, optionally, the band peaks `bands`.
+    /// An envelope of the full-band peaks `peak` and, optionally, the band peaks `bands`,
+    /// all of the mono sum `(L + R) / 2` of the channels, one per 1/150 s window.
     ///
     /// # Errors
     ///
@@ -88,12 +95,12 @@ impl Envelope {
         Ok(Self { peak, bands })
     }
 
-    /// The full-band peaks, one per entry.
+    /// The full-band peaks of the mono sum `(L + R) / 2`, one per 1/150 s entry.
     pub fn peak(&self) -> &[f32] {
         &self.peak
     }
 
-    /// The band peaks, if given.
+    /// The band peaks of the mono sum `(L + R) / 2`, one per 1/150 s entry, if given.
     pub fn bands(&self) -> Option<&Bands> {
         self.bands.as_ref()
     }
@@ -106,14 +113,16 @@ const NO_BANDS_WHITENESS: u8 = defaults::PWAV_FLAT_WHITENESS;
 /// Largest whiteness: three bits.
 const MAX_WHITENESS: u8 = 7;
 
-/// `PWV3` height: `round(DETAIL_HEIGHT_SCALE · peak^DETAIL_HEIGHT_EXPONENT)`, within 0..=28.
-const DETAIL_HEIGHT_SCALE: f32 = 28.0;
-const DETAIL_HEIGHT_EXPONENT: f32 = 2.5;
+/// `PWV3` height: `min(round(DETAIL_HEIGHT_SCALE · peak^DETAIL_HEIGHT_EXPONENT), 31)` of
+/// the mono sum's peak, within 0..=31.
+const DETAIL_HEIGHT_SCALE: f32 = 33.0;
+const DETAIL_HEIGHT_EXPONENT: f32 = 2.1;
 
 /// `PWV3` whiteness: `round(DETAIL_WHITENESS_SCALE · share - DETAIL_WHITENESS_OFFSET)`,
-/// clamped to 0..=7, where `share` is `(mid + high) / (low + mid + high)`.
-const DETAIL_WHITENESS_SCALE: f32 = 12.5;
-const DETAIL_WHITENESS_OFFSET: f32 = 4.5;
+/// clamped to 0..=7, where `share` is `(mid + high) / (low + mid + high)` of the mono sum's
+/// band peaks.
+const DETAIL_WHITENESS_SCALE: f32 = 10.0;
+const DETAIL_WHITENESS_OFFSET: f32 = 2.25;
 
 /// The whiteness of a `PWV3` entry whose bands sum to 0: 7, as in rekordbox's silence,
 /// `0xe0`.
@@ -156,7 +165,7 @@ const TINY_FLOOR: u8 = 1;
 
 /// `PWAV` height from the low band's rms.
 const PREVIEW_LOW_CURVE: Curve = Curve {
-    per_db: 1.35,
+    per_db: 1.25,
     offset: 29.5,
     floor: PREVIEW_FLOOR,
     max: MAX_HEIGHT,
@@ -164,8 +173,8 @@ const PREVIEW_LOW_CURVE: Curve = Curve {
 
 /// `PWAV` height from the peaks' rms, without bands.
 const PREVIEW_PEAK_CURVE: Curve = Curve {
-    per_db: 2.15,
-    offset: 27.0,
+    per_db: 1.85,
+    offset: 29.0,
     floor: PREVIEW_FLOOR,
     max: MAX_HEIGHT,
 };
@@ -180,8 +189,8 @@ const TINY_LOW_CURVE: Curve = Curve {
 
 /// `PWV2` height from the peaks' rms, without bands.
 const TINY_PEAK_CURVE: Curve = Curve {
-    per_db: 0.55,
-    offset: 15.5,
+    per_db: 0.75,
+    offset: 18.0,
     floor: TINY_FLOOR,
     max: MAX_TINY_HEIGHT,
 };
@@ -199,10 +208,11 @@ impl Curve {
     }
 }
 
-/// `round(28 · peak^2.5)`; `peak` is within 0..=1, so the height is within 0..=28.
+/// `min(round(33 · peak^2.1), 31)`; `peak` is within 0..=1, so the height is within 0..=31.
 fn detail_height(peak: f32) -> u8 {
-    // Within 0..=28, so the cast neither truncates nor saturates.
-    (DETAIL_HEIGHT_SCALE * peak.powf(DETAIL_HEIGHT_EXPONENT)).round() as u8
+    let height = (DETAIL_HEIGHT_SCALE * peak.powf(DETAIL_HEIGHT_EXPONENT)).round();
+    // Clamped to 0..=31, so the cast neither truncates nor saturates.
+    height.min(f32::from(MAX_HEIGHT)) as u8
 }
 
 /// `(mid + high) / (low + mid + high)`, or `None` when the sum is 0.
@@ -304,8 +314,9 @@ impl Envelope {
 }
 
 impl WaveformDetail {
-    /// The detail of `envelope`: one column per entry, of height `round(28 · peak^2.5)` and
-    /// the band whiteness (see the [mapping](Envelope#mapping)).
+    /// The detail of `envelope`: one column per entry, of height
+    /// `min(round(33 · peak^2.1), 31)` and the band whiteness (see the
+    /// [mapping](Envelope#mapping)).
     pub fn from_envelope(envelope: &Envelope) -> Self {
         let columns = (0..envelope.peak.len())
             .map(|i| {
@@ -442,17 +453,17 @@ mod tests {
     #[test]
     fn a_full_envelope_maps_to_the_calibrated_tops() {
         let envelope = peaks(vec![1.0; 600]);
-        // round(28 · 1^2.5) = 28.
+        // round(33 · 1^2.1) = 33, capped at 31.
         assert_eq!(
             WaveformDetail::from_envelope(&envelope).data(),
-            [NO_BANDS | 28; 600]
+            [NO_BANDS | 31; 600]
         );
-        // 0 dB: round(27), loud, so whiteness 2 without bands.
+        // 0 dB: round(29), loud, so whiteness 2 without bands.
         assert_eq!(
             WaveformPreview::from_envelope(&envelope).data(),
-            [LOUD | 27; 400]
+            [LOUD | 29; 400]
         );
-        // 0 dB: round(15.5) = 16, clamped to 15.
+        // 0 dB: round(18), clamped to 15.
         assert_eq!(
             TinyWaveformPreview::from_envelope(&envelope).data(),
             [15; 100]
@@ -471,54 +482,56 @@ mod tests {
         let envelope = ramp(800);
         let detail: Vec<u8> = WaveformDetail::from_envelope(&envelope).heights().collect();
         assert_eq!(detail.len(), 800);
-        // round(28 · (i / 799)^2.5): 4.97 at 400, 13.68 at 600.
+        // min(round(33 · (i / 799)^2.1), 31): 7.72 at 400, 18.08 at 600, 33 capped at 799.
         assert_eq!(
             [detail[0], detail[400], detail[600], detail[799]],
-            [0, 5, 14, 28]
+            [0, 8, 18, 31]
         );
         let preview = WaveformPreview::from_envelope(&envelope);
         let heights: Vec<u8> = preview.heights().collect();
-        // Without bands, round(2.15 · dB(rms of the window's peaks) + 27), at least 2:
-        // column 150 is -8.49 dB, so 8.74; column 200 -6.00 dB, 14.10; column 300 -2.48 dB,
-        // 21.67; column 399 -0.005 dB, 26.99. Column 0 is far below the floor.
+        // Without bands, round(1.85 · dB(rms of the window's peaks) + 29), at least 2:
+        // column 100 is -12.01 dB, so 6.78; column 150 -8.49 dB, 13.29; column 200 -6.00 dB,
+        // 17.90; column 300 -2.48 dB, 24.41; column 399 -0.005 dB, 28.99. Column 0 is far
+        // below the floor.
         assert_eq!(
             [
                 heights[0],
+                heights[100],
                 heights[150],
                 heights[200],
                 heights[300],
                 heights[399]
             ],
-            [2, 9, 14, 22, 27]
+            [2, 7, 13, 18, 24, 29]
         );
         let whiteness: Vec<u8> = preview.whitenesses().collect();
         // Below height 5, 5; below 11, 4; louder, 2 without bands.
-        assert_eq!([whiteness[0], whiteness[150], whiteness[399]], [5, 4, 2]);
+        assert_eq!([whiteness[0], whiteness[100], whiteness[399]], [5, 4, 2]);
         let tiny: Vec<u8> = TinyWaveformPreview::from_envelope(&envelope)
             .heights()
             .collect();
-        // round(0.55 · dB + 15.5), at least 1: column 25 is -11.88 dB, so 8.97; column 50
-        // -5.93 dB, 12.24; column 99 -0.04 dB, 15.48.
-        assert_eq!([tiny[0], tiny[25], tiny[50], tiny[99]], [1, 9, 12, 15]);
+        // round(0.75 · dB + 18), within 1..=15: column 25 is -11.88 dB, so 9.09; column 50
+        // -5.93 dB, 13.55; column 99 -0.04 dB, 17.97 clamped to 15.
+        assert_eq!([tiny[0], tiny[25], tiny[50], tiny[99]], [1, 9, 14, 15]);
     }
 
     #[test]
     fn windows_are_cut_in_integer_arithmetic() {
         // 1,000 entries, 2.5 a column: column 0 is [0, 2), column 1 [2, 5), column 2 [5, 7).
-        // A lone 1 in a window of 3 is an rms of -4.77 dB: round(16.74) = 17; in a window of
-        // 2, -3.01 dB: round(20.53) = 21.
+        // A lone 1 in a window of 3 is an rms of -4.77 dB: round(20.17) = 20; in a window of
+        // 2, -3.01 dB: round(23.43) = 23.
         let mut peak = vec![0.0; 1_000];
         peak[2] = 1.0;
         let preview: Vec<u8> = WaveformPreview::from_envelope(&peaks(peak.clone()))
             .heights()
             .collect();
-        assert_eq!(preview[..3], [2, 17, 2]);
+        assert_eq!(preview[..3], [2, 20, 2]);
         peak[2] = 0.0;
         peak[5] = 1.0;
         let preview: Vec<u8> = WaveformPreview::from_envelope(&peaks(peak))
             .heights()
             .collect();
-        assert_eq!(preview[..3], [2, 2, 21]);
+        assert_eq!(preview[..3], [2, 2, 23]);
     }
 
     #[test]
@@ -528,13 +541,13 @@ mod tests {
             let detail = WaveformDetail::from_envelope(&envelope.unwrap());
             detail.whitenesses().next().unwrap()
         };
-        // round(12.5 · (mid + high) / (low + mid + high) - 4.5), within 0..=7.
+        // round(10 · (mid + high) / (low + mid + high) - 2.25), within 0..=7.
         assert_eq!(entry(1.0, 0.0, 0.0), 0);
-        assert_eq!(entry(1.0, 0.5, 0.0), 0);
-        // 6.25 - 4.5 = 1.75; 8.33 - 4.5 = 3.83.
-        assert_eq!(entry(0.5, 0.25, 0.25), 2);
+        // 3.33 - 2.25 = 1.08; 5 - 2.25 = 2.75; 6.67 - 2.25 = 4.42.
+        assert_eq!(entry(1.0, 0.5, 0.0), 1);
+        assert_eq!(entry(0.5, 0.25, 0.25), 3);
         assert_eq!(entry(0.3, 0.3, 0.3), 4);
-        // 12.5 - 4.5 = 8, clamped to 7, from the mid band as from the high.
+        // 10 - 2.25 = 7.75, clamped to 7, from the mid band as from the high.
         assert_eq!(entry(0.0, 1.0, 0.0), 7);
         assert_eq!(entry(0.0, 0.0, 0.5), 7);
         // No band energy: silence, which rekordbox writes as 0xe0, whiteness 7.
@@ -546,19 +559,19 @@ mod tests {
 
     #[test]
     fn preview_whiteness_is_5_below_height_5_and_4_below_height_11() {
-        // Without bands, round(2.15 · dB + 27): 0.29 is -10.75 dB, so round(3.88) = 4;
-        // 0.305 -10.31 dB, round(4.83) = 5; 0.4 -7.96 dB, round(9.89) = 10; 0.42 -7.54 dB,
-        // round(10.80) = 11, loud.
+        // Without bands, round(1.85 · dB + 29): 0.21 is -13.56 dB, so round(3.92) = 4;
+        // 0.225 -12.96 dB, round(5.03) = 5; 0.305 -10.31 dB, round(9.92) = 10; 0.33
+        // -9.63 dB, round(11.19) = 11, loud.
         let preview = |p| WaveformPreview::from_envelope(&peaks(vec![p; 800]));
-        assert_eq!(preview(0.29).data(), [NO_BANDS | 4; 400]);
-        assert_eq!(preview(0.305).data(), [HUSHED | 5; 400]);
-        assert_eq!(preview(0.4).data(), [HUSHED | 10; 400]);
-        assert_eq!(preview(0.42).data(), [LOUD | 11; 400]);
+        assert_eq!(preview(0.21).data(), [NO_BANDS | 4; 400]);
+        assert_eq!(preview(0.225).data(), [HUSHED | 5; 400]);
+        assert_eq!(preview(0.305).data(), [HUSHED | 10; 400]);
+        assert_eq!(preview(0.33).data(), [LOUD | 11; 400]);
     }
 
     #[test]
     fn loud_preview_whiteness_steps_with_the_high_bands_share() {
-        // Low 0.5 is height 21, loud; the high band's share of the summed bands is 0 below
+        // Low 0.5 is height 22, loud; the high band's share of the summed bands is 0 below
         // 0.08, 2 below 0.17, else 3. The mid band only dilutes the share.
         let whiteness = |mid: f32, high: f32| {
             let envelope = Envelope::new(
@@ -566,7 +579,7 @@ mod tests {
                 bands(vec![0.5; 800], vec![mid; 800], vec![high; 800]),
             );
             let preview = WaveformPreview::from_envelope(&envelope.unwrap());
-            assert!(preview.heights().all(|h| h == 21));
+            assert!(preview.heights().all(|h| h == 22));
             let whiteness: Vec<u8> = preview.whitenesses().collect();
             assert!(whiteness.iter().all(|&w| w == whiteness[0]));
             whiteness[0]
@@ -581,7 +594,7 @@ mod tests {
 
     #[test]
     fn preview_heights_follow_the_low_band_and_whiteness_the_windows_summed_bands() {
-        // Two entries a column, low 0.5 (-6.02 dB: round(1.35 · -6.02 + 29.5) = 21) and
+        // Two entries a column, low 0.5 (-6.02 dB: round(1.25 · -6.02 + 29.5) = 22) and
         // mid and high 1, a high share of 0.4: 3. The peaks don't count.
         // Column 0: entry 0 has no mid or high, entry 1 mid and high 0.1: summed high share
         // 0.1 / 1.2 = 0.083, so 2 (entry 0 alone would be 0, entry 1 alone 2).
@@ -594,8 +607,8 @@ mod tests {
         let envelope = Envelope::new(vec![1.0; 800], bands(low, mid, high)).unwrap();
         let preview = WaveformPreview::from_envelope(&envelope);
         let heights: Vec<u8> = preview.heights().collect();
-        assert_eq!(heights[..4], [21, 2, 21, 21]);
-        assert!(heights[2..].iter().all(|&h| h == 21));
+        assert_eq!(heights[..4], [22, 2, 22, 22]);
+        assert!(heights[2..].iter().all(|&h| h == 22));
         let whiteness: Vec<u8> = preview.whitenesses().collect();
         assert_eq!(whiteness[..4], [2, 5, 0, 3]);
         // PWV2 from the low band too, without whiteness: column 0's rms, with two of eight
@@ -632,7 +645,7 @@ mod tests {
         assert_eq!(data.len(), 400);
         // Empty before any entry: 0, not even the floor height or a whiteness.
         assert_eq!(data[..7], [0; 7]);
-        assert_eq!(data[7..15], [LOUD | 27; 8]);
+        assert_eq!(data[7..15], [LOUD | 29; 8]);
         assert_eq!(data[399], NO_BANDS | 2);
         // PWV2 column k covers [k/2, (k+1)/2): odd columns hold entry (k-1)/2, even ones
         // are empty and take the previous column's.
@@ -653,8 +666,8 @@ mod tests {
             [15; 100]
         );
         let preview = WaveformPreview::from_envelope(&envelope);
-        assert_eq!(preview.data()[..3], [0, 0, LOUD | 27]);
-        assert!(preview.data()[2..].iter().all(|&c| c == LOUD | 27));
+        assert_eq!(preview.data()[..3], [0, 0, LOUD | 29]);
+        assert!(preview.data()[2..].iter().all(|&c| c == LOUD | 29));
     }
 
     #[test]
@@ -682,7 +695,10 @@ mod tests {
         fn mapped_waveforms_have_rekordboxs_columns_and_heights(envelope in envelope()) {
             let detail = WaveformDetail::from_envelope(&envelope);
             prop_assert_eq!(detail.data().len(), envelope.peak().len());
-            let expected = envelope.peak().iter().map(|p| (28.0 * p.powf(2.5)).round() as u8);
+            let expected = envelope
+                .peak()
+                .iter()
+                .map(|p| ((33.0 * p.powf(2.1)).round() as u8).min(31));
             prop_assert!(detail.heights().eq(expected));
             let preview = WaveformPreview::from_envelope(&envelope);
             prop_assert_eq!(preview.data().len(), 400);

@@ -2,7 +2,14 @@
 
 Read and write Pioneer CDJ/rekordbox USB exports (`export.pdb`, ANLZ) without rekordbox.
 
-**Status: early work.** Nothing is implemented yet and the API will change.
+**Status: 0.1.2.** Sticks built entirely by cdj-media load and play on the CDJ-2000 and
+CDJ-2000NXS. They show:
+- playlists, title, artist, album, key and BPM;
+- the INFO screen and artwork;
+- beat grids with bars, hot cues and memory cues;
+- waveforms (overview, and the large waveform on the NXS).
+
+The players re-analyse nothing. The API is young and may still change.
 
 ## Scope
 
@@ -11,7 +18,123 @@ This crate owns Pioneer's on-stick formats: DeviceSQL `export.pdb` pages, ANLZ t
 `PIONEER/` and `/Contents/Artist/Album` path layout.
 
 It has no audio decoding, no analysis and no image processing. Callers supply beatgrids,
-cues, waveform envelopes and JPEG artwork.
+cues, waveform envelopes and JPEG artwork, and copy the audio files themselves.
+
+## Usage
+
+```rust
+let mut builder = ExportBuilder::new(ExportDate::new(2026, 12, 8).unwrap());
+let track = builder.add_track(NewTrack { /* tags, frames, grid, cues, waveform, artwork */ ..Default::default() })?;
+let playlist = builder.add_playlist("Friday", None)?;
+builder.add_to_playlist(playlist, track)?;
+let export = builder.build()?;
+export.write_to(stick_root)?; // export.pdb, ANLZ files, artwork; refuses to overwrite
+for (track, path) in export.audio_destinations() { /* copy the audio to path.as_stick_path().under(stick_root) */ }
+```
+
+`examples/mdma_export.rs` builds a complete stick from an MDMA export, and is the working
+reference.
+
+## Reverse-engineering findings
+
+What we learned beyond the published format references, from rekordbox exports and from
+hardware runs on a CDJ-2000NXS (firmware 1.44) and a CDJ-2000. The details and evidence are
+in `docs/adr/`, `docs/format-notes.md` and `docs/hardware/`.
+
+### Testing on the players: the NXS caches track info
+
+The CDJ-2000NXS keeps track info and artwork in memory until it's powered off. A stick that
+can't supply INFO shows the cached INFO and artwork for any track the player saw on an earlier,
+working stick. **Only a cold start counts:** power off with no stick in, then insert the stick.
+Several of our early "works" results were cache hits (`docs/hardware/info.md`).
+
+### The analysis folder is a hash of the audio path (ADR-019)
+
+The NXS ignores a track row's analysis path. It computes the folder from the audio file's
+stick path, and analyses the track itself if no `.DAT` is there. The function, recovered from
+the data alone and matching all 843 analysis files on our fixtures:
+
+    input: the audio path as in the track row (leading "/", no NUL), as UTF-16 code units
+    h = 0;  for each unit c:  h = (h * 0x34F5501D + c) mod 2^32
+    d2 = ((h * 0x93B6) mod 2^32) mod 200003
+    d1 = bits 0, 2, 6, 7, 9, 13, 16 of d2, packed into bits 0..6
+    folder = /PIONEER/USBANLZ/P{d1:03X}/{d2:08X}/
+
+Paths that collide share the folder as `ANLZ0000`, `ANLZ0001`, …. On the NXS, each track
+keeps its own cues (hardware run D).
+
+### Table 19 is required for INFO and artwork (ADR-022)
+
+`export.pdb` table 19 holds one 40-byte row:
+- u16 0x0280, then an `index_shift`;
+- a u32 **track count**;
+- 4 zero bytes;
+- the database's creation date as `YYYY-MM-DD`;
+- two offset bytes, the string `"1000"`, and an empty string.
+
+It's usually listed as "history". We found what it holds and that it matters by cold-start
+bisection:
+- without the row, the NXS shows no INFO screen on any track;
+- without a table 19 data page at all, it also shows no artwork.
+
+### What the NXS doesn't need
+
+All tested from a cold start:
+- `exportExt.pdb`;
+- rekordbox's per-track `unknown2` at row offset 0x14 (the track id works);
+- its numeric string slots 2–4 (defaults work);
+- play counts.
+
+The NXS writes back into `export.pdb`:
+- it adds 2 to the header's `sequence` on every mount;
+- it fills the history tables (11, 12) in place;
+- it adds `LOG/`, `USBMNG.DAT` and `RBFLTR.DAT`.
+
+### The large waveform needs `.EXT` (ADR-020)
+
+The NXS draws its large waveform from PWV3 in `ANLZ0000.EXT`: tags `PPTH PWV3 PCOB PCOB`,
+where rekordbox's `.EXT` PCOBs are always empty. The entry count is
+`ceil(frames · 150 / sample_rate)`. So a track's length is best given as a sample-frame
+count, from which the row's duration and every waveform length follow.
+
+### Mapping a 150/s envelope to Pioneer's waveforms (ADR-021)
+
+From a linear peak envelope at 150 entries per second, with low/mid/high bands (crossovers
+200 Hz and 2.5 kHz), fitted to rekordbox's own output. rekordbox's waveforms follow the
+**mono sum** `(L + R) / 2` of the channels, not the louder channel, so every peak and band
+peak is of the mono sum over each 1/150 s window (since 0.2.0). Last recalibrated on 92
+tracks with 5-fold cross-validation:
+- **PWV3 (large):**
+  - height = `min(round(33 · peak^2.1), 31)`;
+  - whiteness = `round(10 · (mid+high)/sum − 2.25)`, within 0..7.
+- **PWAV (overview, 400 columns):**
+  - height = `round(1.25 · dB(rms of the low band) + 29.5)`, within 2..31 (without bands,
+    `round(1.85 · dB(rms of the peaks) + 29)`);
+  - whiteness steps on the high band's share of the column: 0 below 0.08, 2 below 0.17,
+    else 3; 4 for columns below height 11 and 5 below height 5.
+- **PWV2 (100 columns):** height = `round(0.5 · dB(rms of the low band) + 17.5)`, within
+  1..15 (without bands, `round(0.75 · dB(rms of the peaks) + 18)`).
+
+Mean errors against rekordbox are about 0.36 (PWV3 height), 0.47 (PWV3 whiteness), 1.9
+(PWAV height), 1.0 (PWAV whiteness) and 1.2 (PWV2). rekordbox appears to apply a per-track
+gain to the overview that a plain envelope doesn't explain.
+
+### Smaller findings
+
+- **Artwork:**
+  - the path is `/PIONEER/Artwork/{id / 20 + 1:05}/a{id}.jpg`;
+  - current rekordbox writes an 80×80 file plus a 240×240 `_m` copy (named `c{id}`);
+  - the NXS shows a single baseline JPEG of any size we tried.
+- **Header:** `unknown2` is 5 in fresh exports.
+- **Fixed tables:** tables 17 and 18 hold fixed browse-menu rows.
+- **Page flags:** bit 0x10 marks a data page that holds deleted rows (0x24 vs 0x34).
+- **Beat grids:** the first beat in the grid is a downbeat, and the beats run back to the
+  earliest one at or after 0 ms, as rekordbox writes them.
+- **Track row:**
+  - its tempo comes from the grid;
+  - for tracks without a grid it can be set on its own, so the CDJ shows and sorts by BPM
+    without drawing a grid.
+- **Keys:** the player shows the key string as stored, Camelot or standard.
 
 ## References
 
@@ -22,14 +145,18 @@ cues, waveform envelopes and JPEG artwork.
 
 ## Roadmap
 
-- Phase 1: CDJ-2000 and CDJ-2000NXS. `export.pdb` plus `.DAT` (PQTZ, PCOB, PWAV/PWV2,
-  PPTH), plus PWV3 if the NXS reads it.
-- Later: `.EXT` colour waveforms, then OneLibrary.
+- **Phase 1** (CDJ-2000, CDJ-2000NXS): done, apart from MP3 (which needs a real PVBR
+  index).
+- **Next:**
+  - reading the play history the players write back;
+  - `.EXT` colour waveforms and cue colours for nexus2-era players;
+  - then OneLibrary.
 
 ## Test fixtures
 
-Fixtures are metadata and analysis output exported by rekordbox from real tracks. Audio is
-never committed.
+Unit tests use synthetic data. Local tests run against real sticks under `local-fixtures/`,
+which is never committed and is skipped when missing. Fixtures are metadata and analysis
+output exported by rekordbox from real tracks. Audio is never committed.
 
 ## License
 

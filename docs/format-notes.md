@@ -70,6 +70,13 @@ rekordbox-exported, CDJ-played stick.
     in PWAV height.
   - PWAV whiteness tracks loudness more than band balance: columns of height 0 to 7 are
     mostly 4 or 5, louder ones mostly 0, 2 or 3. No band-share rule tried beats MAE 1.2.
+  - These findings used envelopes of the louder channel. rekordbox's waveforms follow the
+    **mono sum** `(L + R) / 2` instead; on mono-sum envelopes of 92 tracks (5-fold
+    cross-validated, 0.2.0) PWV3 height is `min(round(33 · peak^2.1), 31)` at MAE 0.36
+    (97% within ±1) and whiteness `round(10 · share − 2.25)` at MAE 0.47; PWAV height
+    `round(1.25 · dB + 29.5)` of the low band (`round(1.85 · dB + 29)` of the peaks without
+    bands) at MAE 1.87, and PWV2 `round(0.5 · dB + 17.5)` (`round(0.75 · dB + 18)` without
+    bands) at MAE 1.23. The PWAV whiteness steps are unchanged, at MAE 1.04.
 - **`.EXT` files** (`tests/anlz_local.rs::ext_files_survey`, both sticks; 826 tracks
   with a `.DAT` and an `.EXT` on the old stick, 6 on hw1):
   - **PMAI header:** always the modal `.DAT` header
