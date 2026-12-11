@@ -277,6 +277,7 @@ fn tags_and_own_dates_reach_the_row() {
             analysis_date: ExportDate::new(2024, 1, 3),
             release_date: "1997-09-22".into(),
             lyricist: "Lyricist".into(),
+            message: "Message".into(),
             play_count: 12,
             ..track("Björk", "Ålbum", "01.aiff")
         })
@@ -314,9 +315,42 @@ fn tags_and_own_dates_reach_the_row() {
     assert_eq!(row.analysis_date(), Some("2024-01-03"));
     assert_eq!(row.release_date(), Some("1997-09-22"));
     assert_eq!(row.lyricist(), "Lyricist");
+    assert_eq!(row.message(), "Message");
     assert_eq!(row.play_count(), 12);
     assert_eq!((db.artists().len(), db.albums().len()), (4, 1));
     assert_eq!(db.dangling_references().count(), 0);
+}
+
+/// Issue #8: the message reaches the row, and an empty one, the default, stays empty and
+/// changes nothing: the export is the one built without setting it.
+#[test]
+fn the_message_reaches_the_row_and_an_empty_one_changes_nothing() {
+    let mut builder = ExportBuilder::new(date());
+    let id = builder
+        .add_track(NewTrack {
+            message: "Play me loud".into(),
+            ..track("A", "B", "c.aiff")
+        })
+        .unwrap();
+    let db = database(&builder.build().unwrap());
+    assert_eq!(db.track(id).unwrap().message(), "Play me loud");
+
+    let mut empty = ExportBuilder::new(date());
+    let id = empty
+        .add_track(NewTrack {
+            message: String::new(),
+            ..track("A", "B", "c.aiff")
+        })
+        .unwrap();
+    let mut unset = ExportBuilder::new(date());
+    unset.add_track(track("A", "B", "c.aiff")).unwrap();
+    let built = empty.build().unwrap();
+    assert_eq!(database(&built).track(id).unwrap().message(), "");
+    // Not `assert_eq!`: the exports' bytes would flood the output.
+    assert!(
+        built == unset.build().unwrap(),
+        "an empty message changed the export"
+    );
 }
 
 #[test]
@@ -661,6 +695,13 @@ fn a_row_too_big_for_a_page_is_refused() {
     assert_refused_with(
         NewTrack {
             comment: too_long(),
+            ..bad()
+        },
+        heap_overflow(),
+    );
+    assert_refused_with(
+        NewTrack {
+            message: too_long(),
             ..bad()
         },
         heap_overflow(),

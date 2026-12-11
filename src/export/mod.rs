@@ -219,6 +219,8 @@ pub struct NewTrack {
     pub release_date: String,
     /// Lyricist.
     pub lyricist: String,
+    /// Message; empty by default.
+    pub message: String,
     /// Play count.
     pub play_count: u16,
     /// The date added; the builder's date when `None`.
@@ -410,6 +412,7 @@ impl ExportBuilder {
             date_added: date(track.date_added),
             release_date: track.release_date.clone(),
             lyricist: track.lyricist.clone(),
+            message: track.message.clone(),
             play_count: track.play_count,
             mix_name: track.mix_name.clone(),
             analysis_path: dat_path.as_str().to_owned(),

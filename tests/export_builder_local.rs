@@ -125,6 +125,7 @@ fn new_track(db: &Database, t: &Track, dat: &AnlzFile, ext: &AnlzFile) -> NewTra
         ),
         release_date: t.release_date().unwrap_or_default().to_owned(),
         lyricist: t.lyricist().to_owned(),
+        message: t.message().to_owned(),
         play_count: t.play_count(),
         artwork: t.artwork_id().map(|_| JPEG.to_vec()),
         date_added: date(t.date_added()),

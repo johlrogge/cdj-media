@@ -171,7 +171,7 @@ This reverses ADR-016's note that it stays crate-private.
 
 `NewTrack` has public fields and `Default`, like `TrackFields`:
 - **tags:** title, artist, album, album artist, composer, remixer, original artist, lyricist,
-  genre, label, key, comment, mix name and ISRC as text; year, release date, track number,
+  genre, label, key, comment, message (amended by issue #8), mix name and ISRC as text; year, release date, track number,
   disc number, rating, colour and play count;
 - **audio metadata:** file name, `AudioFormat`, file size, the exact length as a frame count
   (`frames: u64`, amended by issue #2 from a duration in ms), sample rate, depth and
