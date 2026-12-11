@@ -33,6 +33,7 @@
 //! fresh file with [`Database::to_pdb`].
 
 pub(crate) mod defaults;
+pub mod ext;
 mod file;
 mod ids;
 pub mod model;
@@ -43,9 +44,10 @@ mod table;
 mod testutil;
 mod writer;
 
+pub use ext::ExtDatabase;
 pub use file::Pdb;
 pub use ids::{
-    AlbumId, ArtistId, ArtworkId, ColorId, GenreId, KeyId, LabelId, PlaylistId, TrackId,
+    AlbumId, ArtistId, ArtworkId, ColorId, GenreId, KeyId, LabelId, PlaylistId, TagId, TrackId,
 };
 pub use model::Database;
 pub use page::{DataBody, IndexBody, Page, PageBody, RawRow, RowGroup};

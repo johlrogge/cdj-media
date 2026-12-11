@@ -87,6 +87,35 @@ id! {
     PlaylistId(NonZeroU32, u32)
 }
 
+/// The id of a My Tag or a My Tag category: a row of `exportExt.pdb`'s table 3 (ADR-023).
+///
+/// Opaque: rekordbox's categories have ids 1 to 4, and its tags 32-bit values that look
+/// like hashes, so an id is never a rank or an order. Ids are only compared for equality.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TagId(NonZeroU32);
+
+impl TagId {
+    /// The id with raw value `value`, or `None` for 0, which means "none".
+    pub const fn new(value: u32) -> Option<Self> {
+        match NonZeroU32::new(value) {
+            Some(value) => Some(Self(value)),
+            None => None,
+        }
+    }
+
+    /// The raw value, never 0.
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+}
+
+impl From<TagId> for u32 {
+    /// The raw value.
+    fn from(id: TagId) -> u32 {
+        id.get()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
@@ -116,6 +145,16 @@ mod tests {
         assert_eq!(u32::from(KeyId::new(5).unwrap()), 5);
         assert_eq!(u32::from(ColorId::new(0x1234).unwrap()), 0x1234);
         assert_eq!(u32::from(ArtworkId::new(7).unwrap()), 7);
+    }
+
+    #[test]
+    fn a_tag_id_is_any_non_zero_u32() {
+        assert_eq!(TagId::new(0), None);
+        // Tag ids look like hashes: the whole u32 range occurs.
+        for value in [1, 4, 0x8000_0001, u32::MAX] {
+            assert_eq!(TagId::new(value).map(TagId::get), Some(value));
+        }
+        assert_eq!(u32::from(TagId::new(7).unwrap()), 7);
     }
 
     proptest! {
