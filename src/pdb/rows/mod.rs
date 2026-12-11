@@ -18,7 +18,8 @@ pub use track::{FileType, OtherFileType, Track, TrackFields, TrackString};
 
 use super::{ExportTable, RawRow};
 use crate::error::{DecodeError, EncodeError};
-use tail::{Layout, NameTail, TailContexts, read_id};
+pub(super) use tail::read_id;
+use tail::{Layout, NameTail, TailContexts};
 
 /// The heap bytes of a database info row: rekordbox's rows lie 40 bytes apart (ADR-022).
 const DATABASE_INFO_LEN: usize = 40;
