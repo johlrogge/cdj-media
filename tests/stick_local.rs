@@ -25,11 +25,15 @@ fn issue_kinds(issues: &[Issue]) -> BTreeMap<&'static str, usize> {
     let mut kinds = BTreeMap::new();
     for issue in issues {
         let kind = match issue {
-            Issue::Dangling(_) => "dangling",
-            Issue::ExtDangling(_) => "ext dangling",
+            Issue::MissingTrackDetail { .. } => "missing track detail",
+            Issue::MissingAlbumArtist { .. } => "missing album artist",
+            Issue::MissingPlaylistTrack { .. } => "missing playlist track",
+            Issue::EntriesOfMissingPlaylist { .. } => "entries of missing playlist",
+            Issue::MissingMyTagCategory { .. } => "missing My Tag category",
+            Issue::MissingMyTag { .. } => "missing My Tag",
             Issue::TaggedTrackMissing { .. } => "tagged track missing",
             Issue::Unreadable(_) => "unreadable",
-            Issue::UnreachablePlaylist { .. } => "unreachable playlist",
+            Issue::PlaylistMoved { .. } => "playlist moved",
             Issue::BadAudioPath { .. } => "bad audio path",
             _ => "other",
         };
@@ -56,7 +60,8 @@ fn shape(nodes: &[PlaylistNode], depth: usize) -> (usize, usize, usize, usize) {
     out
 }
 
-/// Every playlist and folder of the database reachable from the root, every entry kept.
+/// Every playlist and folder of the database is in the tree, misplaced ones at the top level,
+/// and every entry is kept.
 #[test]
 fn the_playlist_tree_holds_every_playlist_and_entry() {
     for stick_name in FIXTURES {

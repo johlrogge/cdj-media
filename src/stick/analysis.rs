@@ -1,7 +1,9 @@
 //! [`TrackAnalysis`]: a track's beat grid, cues and phrases in music terms (ADR-024,
 //! ADR-025).
 
-use crate::anlz::{AnlzFile, Beat, CueSpan, ExtendedCue, HotCueSlot, PhraseEntry, SongStructure};
+use crate::anlz::{
+    AnlzFile, Beat, Cue, CueList, CueSpan, ExtendedCue, HotCueSlot, PhraseEntry, SongStructure,
+};
 
 /// What a track's analysis files (`.DAT` and `.EXT`) say about the music: its beat grid,
 /// cues and phrases. The grid and cues mirror [`NewTrack`](crate::export::NewTrack)'s.
@@ -9,6 +11,9 @@ use crate::anlz::{AnlzFile, Beat, CueSpan, ExtendedCue, HotCueSlot, PhraseEntry,
 /// The cues come from the `.EXT`'s `PCO2` lists when it has them, which add hot cues D to
 /// H, names, colours and loop sizes; otherwise from the `.DAT`'s `PCOB` lists. Each kind
 /// (hot or memory) is taken from `PCO2` on its own.
+///
+/// No cue is dropped: an entry of the hot-cue list without a slot (`hot_cue` 0, which
+/// means memory) is a memory cue (ADR-024 amendment).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TrackAnalysis {
@@ -16,7 +21,9 @@ pub struct TrackAnalysis {
     pub beat_grid: Vec<Beat>,
     /// The hot cues, in file order.
     pub hot_cues: Vec<HotCue>,
-    /// The memory points and loops, in file order.
+    /// The memory points and loops: the memory list's entries in file order, then the
+    /// hot-cue list's entries without a slot, in file order. The hot-cue list is the one
+    /// [`hot_cues`](Self::hot_cues) come from.
     pub memory_cues: Vec<MemoryCue>,
     /// rekordbox's phrase analysis; `None` when the track has no `.EXT` or its `.EXT` has
     /// no `PSSI`.
@@ -339,18 +346,27 @@ impl Phrases {
 impl TrackAnalysis {
     /// The music of a decoded `.DAT` file and, when the track has one, its `.EXT`.
     pub(super) fn from_files(dat: &AnlzFile, ext: Option<&AnlzFile>) -> Self {
-        let hot_cues = match ext.and_then(AnlzFile::extended_hot_cues) {
-            Some(list) => list.cues().iter().filter_map(extended_hot_cue).collect(),
-            None => dat
-                .hot_cues()
-                .map(|list| {
-                    let slotted =
-                        |cue: &crate::anlz::Cue| Some(HotCue::new(cue.hot_cue()?, cue.span()));
-                    list.cues().iter().filter_map(slotted).collect()
-                })
-                .unwrap_or_default(),
-        };
-        let memory_cues = match ext.and_then(AnlzFile::extended_memory_cues) {
+        let (hot_cues, slotless): (Vec<HotCue>, Vec<MemoryCue>) =
+            match ext.and_then(AnlzFile::extended_hot_cues) {
+                Some(list) => {
+                    let cues = list.cues().iter();
+                    let slotless = cues.clone().filter(|cue| cue.hot_cue().is_none());
+                    (
+                        cues.filter_map(extended_hot_cue).collect(),
+                        slotless.map(extended_memory_cue).collect(),
+                    )
+                }
+                None => {
+                    let cues = dat.hot_cues().map_or(&[][..], CueList::cues).iter();
+                    let slotless = cues.clone().filter(|cue| cue.hot_cue().is_none());
+                    let slotted = |cue: &Cue| Some(HotCue::new(cue.hot_cue()?, cue.span()));
+                    (
+                        cues.filter_map(slotted).collect(),
+                        slotless.map(|cue| MemoryCue::new(cue.span())).collect(),
+                    )
+                }
+            };
+        let mut memory_cues: Vec<MemoryCue> = match ext.and_then(AnlzFile::extended_memory_cues) {
             Some(list) => list.cues().iter().map(extended_memory_cue).collect(),
             None => dat
                 .memory_cues()
@@ -360,6 +376,7 @@ impl TrackAnalysis {
                 })
                 .unwrap_or_default(),
         };
+        memory_cues.extend(slotless);
         Self {
             beat_grid: dat
                 .beat_grid()

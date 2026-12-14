@@ -46,7 +46,8 @@ your own transport.
 ```rust
 let stick = Stick::open(DirectorySource::new(stick_root))?; // fails only without a usable export.pdb
 for track in stick.tracks() {
-    // TrackInfo: names as Option<String>, key, colour, My Tags, dates, tempo, duration_secs,
+    // TrackInfo: names as Option<String>, key, colour, My Tags, dates (StickDate: a date, or
+    // the text as stored), tempo, duration_secs,
     // and track.audio: path, format, file_size (bytes), sample_rate, bitrate, sample_depth,
     // as the pdb records them (NewTrack's names).
     let artwork = stick.artwork(track.id)?;   // Option<Artwork>: the large `_m` image first
@@ -54,15 +55,18 @@ for track in stick.tracks() {
                                               // memory_cues (MemoryCue), phrases (Option<Phrases>)
 }
 let tree = stick.playlists();  // PlaylistNode { id, name, kind: Folder(children) | Playlist(tracks) },
-                               // in rekordbox's order
-let problems = stick.issues(); // dangling references, unreachable playlists, bad audio paths,
-                               // unreadable exportExt.pdb, ...; each one Displays
+                               // in rekordbox's order; nothing is dropped: misplaced nodes are
+                               // shown at the top level
+let problems = stick.issues(); // in music terms: missing track details, moved playlists, missing
+                               // playlist tracks, bad audio paths, ...; each one Displays, e.g.
+                               // "playlist 'Sets/Warm' lists a track the stick doesn't have at position 3"
 ```
 
 The analysis reads the track's `.DAT` and the `.EXT` beside it (ADR-025). From the `.EXT`'s
 `PCO2` lists, cues gain names, colours (`CueColor` for hot cues, a colour row for memory
 cues), quantized loop sizes, and hot cues D to H; without an `.EXT` they come from the `.DAT`
-as before. `phrases` is rekordbox's phrase analysis (`PSSI`): the mood, the lighting bank, and
+as before. An entry of a hot-cue list without a slot is a memory cue, listed after the memory
+list's own. `phrases` is rekordbox's phrase analysis (`PSSI`): the mood, the lighting bank, and
 each phrase's start beat, kind named for the mood (`Intro(1)`, `Up(3)`, `Verse(4)`, `Chorus(2)`,
 …) and fill-in.
 

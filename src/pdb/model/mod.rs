@@ -171,7 +171,7 @@ impl Database {
     }
 
     /// The entries of `playlist` as held, 0 references as `None`.
-    fn entries_of(&self, playlist: Option<PlaylistId>) -> &[Option<TrackId>] {
+    pub(crate) fn entries_of(&self, playlist: Option<PlaylistId>) -> &[Option<TrackId>] {
         self.playlist_tracks
             .get(&playlist)
             .map_or(&[], Vec::as_slice)

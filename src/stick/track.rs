@@ -1,5 +1,7 @@
 //! [`TrackInfo`]: a track in music terms, built on demand from the databases (ADR-024).
 
+use std::fmt;
+
 use crate::encoding::Bpm;
 use crate::export::{ExportDate, MyTagName};
 use crate::layout::StickPath;
@@ -53,10 +55,11 @@ pub struct TrackInfo {
     pub year: Option<u16>,
     /// Release date, as stored.
     pub release_date: Option<String>,
-    /// Date added; `None` when not set or not `YYYY-MM-DD`.
-    pub date_added: Option<ExportDate>,
-    /// Analysis date; `None` when not set or not `YYYY-MM-DD`.
-    pub analysis_date: Option<ExportDate>,
+    /// Date added: a date, or the text as stored when it is no `YYYY-MM-DD` date; `None`
+    /// only when empty or not set.
+    pub date_added: Option<StickDate>,
+    /// Analysis date, as [`date_added`](Self::date_added).
+    pub analysis_date: Option<StickDate>,
     /// Track number; `None` for 0.
     pub track_number: Option<u32>,
     /// Disc number; `None` for 0.
@@ -162,6 +165,49 @@ impl ColorLabel {
     }
 }
 
+/// A date as a track row holds it: a valid `YYYY-MM-DD` date, or any other text, kept as
+/// stored so nothing is lost (ADR-024, amendment).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum StickDate {
+    /// A valid `YYYY-MM-DD` date.
+    Date(ExportDate),
+    /// Any other text, as stored; never empty.
+    Text(String),
+}
+
+impl StickDate {
+    /// The date `text` holds: [`Date`](Self::Date) when [`ExportDate::parse`] reads it,
+    /// [`Text`](Self::Text) otherwise; `None` for empty text.
+    pub fn parse(text: &str) -> Option<Self> {
+        if text.is_empty() {
+            return None;
+        }
+        Some(match ExportDate::parse(text) {
+            Some(date) => Self::Date(date),
+            None => Self::Text(text.to_owned()),
+        })
+    }
+
+    /// The date, when it is one; `None` for [`Text`](Self::Text).
+    pub fn date(&self) -> Option<ExportDate> {
+        match self {
+            Self::Date(date) => Some(*date),
+            Self::Text(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for StickDate {
+    /// `YYYY-MM-DD` for a date, the text as stored otherwise.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Date(date) => date.fmt(f),
+            Self::Text(text) => f.write_str(text),
+        }
+    }
+}
+
 /// `text` as an owned string; `None` when it is empty.
 fn non_empty(text: &str) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
@@ -172,12 +218,10 @@ fn non_zero<T: PartialEq + Default>(n: T) -> Option<T> {
     (n != T::default()).then_some(n)
 }
 
-/// The [`TrackInfo`] of `track`.
-pub(super) fn track_info(db: &Database, ext: &ExtDatabase, track: &Track) -> TrackInfo {
-    let artist = |a: Option<&crate::pdb::model::Artist>| a.and_then(|a| non_empty(a.name()));
-    let album = db.album_of(track);
-    let my_tags = ext
-        .tags_of(track.id())
+/// The My Tags of `track`, in rekordbox's order, leaving out tags whose category is
+/// missing.
+pub(super) fn my_tag_names(ext: &ExtDatabase, track: TrackId) -> Vec<MyTagName> {
+    ext.tags_of(track)
         .into_iter()
         .filter_map(|tag| {
             let category = ext.category_of(tag)?;
@@ -186,7 +230,14 @@ pub(super) fn track_info(db: &Database, ext: &ExtDatabase, track: &Track) -> Tra
                 name: tag.name().to_owned(),
             })
         })
-        .collect();
+        .collect()
+}
+
+/// The [`TrackInfo`] of `track`.
+pub(super) fn track_info(db: &Database, ext: &ExtDatabase, track: &Track) -> TrackInfo {
+    let artist = |a: Option<&crate::pdb::model::Artist>| a.and_then(|a| non_empty(a.name()));
+    let album = db.album_of(track);
+    let my_tags = my_tag_names(ext, track.id());
     TrackInfo {
         id: track.id(),
         title: non_empty(track.title()),
@@ -209,8 +260,8 @@ pub(super) fn track_info(db: &Database, ext: &ExtDatabase, track: &Track) -> Tra
         my_tags,
         year: non_zero(track.year()),
         release_date: track.release_date().and_then(non_empty),
-        date_added: track.date_added().and_then(ExportDate::parse),
-        analysis_date: track.analysis_date().and_then(ExportDate::parse),
+        date_added: track.date_added().and_then(StickDate::parse),
+        analysis_date: track.analysis_date().and_then(StickDate::parse),
         track_number: non_zero(track.track_number()),
         disc_number: non_zero(track.disc_number()),
         play_count: track.play_count(),

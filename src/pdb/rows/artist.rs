@@ -234,7 +234,7 @@ mod tests {
         assert_eq!(artist.index_shift(), 0x20);
         assert_eq!(artist.id(), artist_id(5));
         assert_eq!(artist.unknown1(), 3);
-        assert_eq!(artist.name_gap(), []);
+        assert_eq!(artist.name_gap(), [0u8; 0]);
         assert_eq!(artist.name(), &DeviceSqlString::new("Abba"));
         assert_eq!(artist.encode().unwrap(), ABBA[..15]);
     }
@@ -252,7 +252,7 @@ mod tests {
         let artist = decode(&FAR);
         assert!(artist.is_far());
         assert_eq!(artist.unknown1(), 3);
-        assert_eq!(artist.name_gap(), []);
+        assert_eq!(artist.name_gap(), [0u8; 0]);
         assert_eq!(artist.name().as_str(), "Abba");
         assert_eq!(artist.encode().unwrap(), FAR);
     }
