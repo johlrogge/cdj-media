@@ -1,5 +1,9 @@
 //! Typed rows of `exportExt.pdb`'s tables 3 and 4 (ADR-023).
 
+use super::super::defaults::{
+    EXT_CATEGORY_FLAGS, EXT_LINK_UNKNOWN1, EXT_LINK_UNKNOWN2, EXT_TAG_FLAGS, EXT_TAG_SUBTYPE,
+    EXT_TAG_UNKNOWN1, EXT_TAG_UNKNOWN2, EXT_TAG_UNKNOWN3, EXT_TAG_UNKNOWN4,
+};
 use super::super::rows::read_id;
 use super::super::{RawRow, TagId, TrackId};
 use crate::bytes::Writer;
@@ -12,6 +16,8 @@ const TAG_FIXED_LEN: usize = 31;
 const CTX_TAG_OFFSET: &str = "pdb ext tag string offset";
 /// The byte of `flags` that is 1 for a category.
 const CATEGORY_FLAG_BYTE: usize = 3;
+/// What a tag row takes in the heap after its rounded-up length.
+const TAG_TRAILER: usize = 8;
 
 /// Whether a [`TagRow`] is a category or a tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -59,6 +65,58 @@ pub struct TagRow {
 }
 
 impl TagRow {
+    /// A category row as rekordbox writes one (the defaults of `pdb::defaults`), with
+    /// `index_shift` 0 until the page writer sets it.
+    pub(crate) fn new_category(id: TagId, name: &str, position: u32) -> Self {
+        Self::built(id, None, name, position, EXT_CATEGORY_FLAGS)
+    }
+
+    /// A tag row of `category` as rekordbox writes one, with `index_shift` 0 until the page
+    /// writer sets it.
+    pub(crate) fn new_tag(id: TagId, category: TagId, name: &str, position: u32) -> Self {
+        Self::built(id, Some(category), name, position, EXT_TAG_FLAGS)
+    }
+
+    fn built(id: TagId, category: Option<TagId>, name: &str, position: u32, flags: u32) -> Self {
+        Self {
+            subtype: EXT_TAG_SUBTYPE,
+            index_shift: 0,
+            unknown1: EXT_TAG_UNKNOWN1,
+            unknown2: EXT_TAG_UNKNOWN2,
+            category,
+            position,
+            id,
+            flags,
+            unknown3: EXT_TAG_UNKNOWN3,
+            name: DeviceSqlString::new(name),
+            unknown4: DeviceSqlString::new(EXT_TAG_UNKNOWN4),
+        }
+    }
+
+    /// The row with `index_shift` replaced.
+    #[must_use]
+    pub(crate) fn with_index_shift(mut self, index_shift: u16) -> Self {
+        self.index_shift = index_shift;
+        self
+    }
+
+    /// The heap bytes the row takes in a page laid out as rekordbox does: its length
+    /// rounded up to a multiple of 4, plus 8, as between all 24 rows of a fresh export's
+    /// table 3 page (ADR-023).
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`encode`](Self::encode).
+    pub(crate) fn heap_footprint(&self) -> Result<usize, EncodeError> {
+        self.encode()?
+            .len()
+            .checked_next_multiple_of(4)
+            .and_then(|len| len.checked_add(TAG_TRAILER))
+            .ok_or(EncodeError::LengthOverflow {
+                context: "pdb row heap footprint",
+            })
+    }
+
     /// `subtype` (offset 0), as stored.
     pub fn subtype(&self) -> u16 {
         self.subtype
@@ -231,6 +289,16 @@ pub struct TrackTagRow {
 }
 
 impl TrackTagRow {
+    /// A link row as rekordbox writes one (the defaults of `pdb::defaults`).
+    pub(crate) fn new(track: TrackId, tag: TagId) -> Self {
+        Self {
+            unknown1: EXT_LINK_UNKNOWN1,
+            track,
+            tag,
+            unknown2: EXT_LINK_UNKNOWN2,
+        }
+    }
+
     /// `unknown1` (offset 0), not understood.
     pub fn unknown1(&self) -> u32 {
         self.unknown1
@@ -480,6 +548,41 @@ mod tests {
         );
         assert_eq!(tag_err(&bytes[..30]), (AT + 30, CTX_TAG_OFFSET, eof(1, 0)));
         assert_eq!(tag_err(&bytes[..36]).0, AT + 36);
+    }
+
+    #[test]
+    fn built_rows_are_rekordboxs() {
+        let row = TagRow::new_category(TagId::new(2).unwrap(), "Vibe", 1).with_index_shift(0x20);
+        let bytes = vibe();
+        assert_eq!(row.encode().unwrap(), bytes[..bytes.len() - 1]);
+        let row = TagRow::new_tag(
+            TagId::new(0x8bad_f00d).unwrap(),
+            TagId::new(2).unwrap(),
+            "Dreamy",
+            5,
+        )
+        .with_index_shift(0x20);
+        let bytes = tag_bytes(2, 5, 0x8bad_f00d, 0, b"\x0fDreamy");
+        assert_eq!(row.encode().unwrap(), bytes[..bytes.len() - 1]);
+        let link = TrackTagRow::new(TrackId::new(6).unwrap(), TagId::new(0x8bad_f00d).unwrap());
+        assert_eq!(link.encode().unwrap(), LINK[..16]);
+    }
+
+    #[test]
+    fn a_tag_row_takes_its_rounded_up_length_and_8_bytes() {
+        // As between the rows of a fresh export's table 3 page: 36 bytes take 44, 37 and
+        // 40 take 48, 43 take 52.
+        let id = TagId::new(9).unwrap();
+        for (name, len, footprint) in [
+            ("Goa", 36, 44),
+            ("Dark", 37, 48),
+            ("Palette", 40, 48),
+            ("Build down", 43, 52),
+        ] {
+            let row = TagRow::new_tag(id, id, name, 0);
+            assert_eq!(row.encode().unwrap().len(), len, "{name}");
+            assert_eq!(row.heap_footprint(), Ok(footprint), "{name}");
+        }
     }
 
     #[test]

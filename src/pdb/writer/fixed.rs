@@ -106,6 +106,24 @@ const TABLE_18: [[u8; 8]; 17] = [
     [11, 0, 12, 0, 0, 7, 0, 0],
 ];
 
+/// The one row of `exportExt.pdb`'s table 7, the same in all four fixtures (ADR-023): a
+/// `u16` 0x0700, zeros, a `u32` at offset 24, a byte 3, then 5 string offsets, each to an
+/// empty string. Not understood.
+const EXT_TABLE_7: [u8; 39] = [
+    0x00, 0x07, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xee, 0xf1, 0x7b,
+    0xb3, 0x03, 0x22, 0x23, 0x24, 0x25, 0x26, 0x03, 0x03, 0x03, 0x03, 0x03,
+];
+/// The heap bytes the table 7 row takes: its page's `used_size` in all four fixtures.
+const EXT_TABLE_7_FOOTPRINT: usize = 60;
+
+/// rekordbox's one row of `exportExt.pdb`'s table 7 ([`EXT_TABLE_7`]).
+pub(crate) fn ext_table_7_rows() -> Vec<HeapRow> {
+    vec![HeapRow {
+        bytes: EXT_TABLE_7.to_vec(),
+        footprint: EXT_TABLE_7_FOOTPRINT,
+    }]
+}
+
 /// rekordbox's rows of table 17, in slot order; each takes its 8 bytes in the heap.
 pub(crate) fn table_17_rows() -> Vec<HeapRow> {
     eight_byte_rows(&TABLE_17)

@@ -111,6 +111,41 @@ pub(crate) const DATABASE_INFO_UNKNOWN2: &str = "1000";
 /// Database info third string (table 19): empty on both fixtures (ADR-022).
 pub(crate) const DATABASE_INFO_UNKNOWN3: &str = "";
 
+/// `exportExt.pdb` tag and category `subtype` (offset 0, table 3): 0x0680 in every row of
+/// the four fixtures (ADR-023). Checked by `tests/export_ext_local.rs`.
+pub(crate) const EXT_TAG_SUBTYPE: u16 = 0x0680;
+
+/// `exportExt.pdb` tag and category `unknown1` and `unknown2` (offsets 4 and 8, table 3): 0
+/// in every row of the four fixtures (ADR-023).
+pub(crate) const EXT_TAG_UNKNOWN1: u32 = 0;
+
+/// See [`EXT_TAG_UNKNOWN1`].
+pub(crate) const EXT_TAG_UNKNOWN2: u32 = 0;
+
+/// `exportExt.pdb` tag and category `unknown3` (offset 28, table 3): 3 in every row of the
+/// four fixtures (ADR-023).
+pub(crate) const EXT_TAG_UNKNOWN3: u8 = 3;
+
+/// `exportExt.pdb` tag and category `unknown4`, the string after the name (table 3): empty
+/// in every row of the four fixtures (ADR-023).
+pub(crate) const EXT_TAG_UNKNOWN4: &str = "";
+
+/// `exportExt.pdb` category `flags` (offset 24, table 3): bytes `00 00 00 01` in every
+/// category row of the four fixtures (ADR-023).
+pub(crate) const EXT_CATEGORY_FLAGS: u32 = 0x0100_0000;
+
+/// `exportExt.pdb` tag `flags` (offset 24, table 3): 0 in every tag row of the four
+/// fixtures (ADR-023).
+pub(crate) const EXT_TAG_FLAGS: u32 = 0;
+
+/// `exportExt.pdb` link `unknown1` (offset 0, table 4): 0 in every link row of the
+/// fixtures (ADR-023).
+pub(crate) const EXT_LINK_UNKNOWN1: u32 = 0;
+
+/// `exportExt.pdb` link `unknown2` (offset 12, table 4): 3 in every link row of the
+/// fixtures (ADR-023).
+pub(crate) const EXT_LINK_UNKNOWN2: u32 = 3;
+
 /// Playlist tree `unknown` (offset 4): 0 in all 32 rows of the real stick and the one row of
 /// the fresh export. Checked by `writer::local::real_playlist_rows_round_trip`.
 pub(crate) const PLAYLIST_UNKNOWN: u32 = 0;

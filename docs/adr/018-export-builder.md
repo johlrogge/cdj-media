@@ -173,6 +173,11 @@ This reverses ADR-016's note that it stays crate-private.
 - **tags:** title, artist, album, album artist, composer, remixer, original artist, lyricist,
   genre, label, key, comment, message (amended by issue #8), mix name and ISRC as text; year, release date, track number,
   disc number, rating, colour and play count;
+- **My Tags:** `my_tags: Vec<MyTagName { category, name }>` (amended by issue #8, ADR-023).
+  Each category and tag is found by its exact name or inserted, in first-seen order, and a
+  tag given twice is one link. An empty category or name is refused (`ValueOutOfRange`,
+  `"pdb ext tag name"`). `build` writes `PIONEER/rekordbox/exportExt.pdb` only when some
+  track has a tag, so exports without tags are unchanged;
 - **audio metadata:** file name, `AudioFormat`, file size, the exact length as a frame count
   (`frames: u64`, amended by issue #2 from a duration in ms), sample rate, depth and
   bitrate;

@@ -29,6 +29,8 @@ let playlist = builder.add_playlist("Friday", None)?;
 builder.add_to_playlist(playlist, track)?;
 let export = builder.build()?;
 export.write_to(stick_root)?; // export.pdb, ANLZ files, artwork; refuses to overwrite
+// My Tags: NewTrack { my_tags: vec![MyTagName { category: "Genre".into(), name: "Techno".into() }], .. }
+// adds exportExt.pdb; read one back with ExtDatabase::from_pdb.
 for (track, path) in export.audio_destinations() { /* copy the audio to path.as_stick_path().under(stick_root) */ }
 ```
 
