@@ -72,6 +72,23 @@ impl ExportDate {
         };
         (year <= 9999 && (1..=days).contains(&day)).then_some(Self { year, month, day })
     }
+
+    /// The date written `YYYY-MM-DD`, as the track rows hold it: four, two and two ASCII
+    /// digits; `None` for any other text or a date [`new`](Self::new) refuses.
+    pub fn parse(text: &str) -> Option<Self> {
+        let [y0, y1, y2, y3, b'-', m0, m1, b'-', d0, d1] = *text.as_bytes() else {
+            return None;
+        };
+        let number = |digits: &[u8]| {
+            digits.iter().try_fold(0u16, |n, &c| {
+                c.is_ascii_digit().then(|| n * 10 + u16::from(c - b'0'))
+            })
+        };
+        let year = number(&[y0, y1, y2, y3])?;
+        let month = u8::try_from(number(&[m0, m1])?).ok()?;
+        let day = u8::try_from(number(&[d0, d1])?).ok()?;
+        Self::new(year, month, day)
+    }
 }
 
 impl fmt::Display for ExportDate {

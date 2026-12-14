@@ -25,8 +25,15 @@ impl AnlzPath {
     /// The analysis paths of the audio file at `path`, numbered `index` in its folder;
     /// `None` when `index` is above [`MAX_ANLZ_INDEX`], whose names wouldn't be 8.3 names.
     pub fn for_content(path: &ContentPath, index: u16) -> Option<Self> {
+        Self::for_audio_path(path.as_stick_path().as_str(), index)
+    }
+
+    /// The analysis paths of the audio file whose path is the text `path`, as a track row
+    /// holds it (slot 20), numbered `index`; as [`for_content`](Self::for_content), for a
+    /// path read from a stick rather than laid out.
+    pub(crate) fn for_audio_path(path: &str, index: u16) -> Option<Self> {
         (index <= MAX_ANLZ_INDEX).then(|| Self {
-            folder: anlz_folder(path),
+            folder: folder_of(path),
             index,
         })
     }
@@ -139,6 +146,19 @@ mod tests {
             assert_eq!(path.dat().as_str(), format!("{folder}/{name}.DAT"));
             assert_eq!(path.ext().as_str(), format!("{folder}/{name}.EXT"));
         }
+    }
+
+    #[test]
+    fn for_audio_path_hashes_the_rows_text_as_for_content() {
+        let content = ContentPath::for_track("Björk", "Ålbum", "01.aiff");
+        let text = content.as_stick_path().as_str();
+        for index in [0, 1, MAX_ANLZ_INDEX] {
+            assert_eq!(
+                AnlzPath::for_audio_path(text, index),
+                AnlzPath::for_content(&content, index)
+            );
+        }
+        assert_eq!(AnlzPath::for_audio_path(text, MAX_ANLZ_INDEX + 1), None);
     }
 
     /// `ANLZ9999` is the last 8.3 name: a five-digit number is refused.

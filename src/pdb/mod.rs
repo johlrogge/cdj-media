@@ -44,6 +44,11 @@ mod table;
 mod testutil;
 mod writer;
 
+/// Writes rows as a file without checking references, so tests elsewhere in the crate can
+/// build files with dangling ones, as real sticks have.
+#[cfg(test)]
+pub(crate) use writer::{ExtRow, ExtSchema, write_file, write_pdb};
+
 pub use ext::ExtDatabase;
 pub use file::Pdb;
 pub use ids::{
