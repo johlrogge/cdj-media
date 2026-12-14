@@ -12,7 +12,9 @@ mod artwork;
 mod source;
 mod track;
 
-pub use analysis::{HotCue, MemoryCue, TrackAnalysis};
+pub use analysis::{
+    Bank, CueColor, HotCue, MemoryCue, Mood, Phrase, PhraseKind, Phrases, TrackAnalysis,
+};
 pub use artwork::{Artwork, ArtworkVariant, ImageFormat};
 pub use source::{DirectorySource, StickSource};
 pub use track::{AudioFile, ColorLabel, TrackColor, TrackInfo};
@@ -281,7 +283,12 @@ impl<S: StickSource> Stick<S> {
         Err(ReadError::new(standard.as_str(), ReadErrorKind::Missing))
     }
 
-    /// The beat grid and cues of track `id`, from its `.DAT` file (ADR-024).
+    /// The beat grid, cues and phrases of track `id`, from its `.DAT` file and the `.EXT`
+    /// beside it (ADR-024, ADR-025).
+    ///
+    /// The `.EXT` is the chosen `.DAT`'s sibling: the same path with the extension `EXT`.
+    /// A missing `.EXT` is no error: the cues then come from the `.DAT` and there are no
+    /// phrases (see [`TrackAnalysis`]).
     ///
     /// The file is the one at the row's analysis path (slot 14) if its `PPTH` names the
     /// track's audio file; otherwise the first of `ANLZ0000.DAT`, `ANLZ0001.DAT`, … in the
@@ -303,6 +310,11 @@ impl<S: StickSource> Stick<S> {
     /// 2. when slot 14 is empty, the first numbered file that doesn't decode, as
     ///    [`Decode`](ReadErrorKind::Decode) naming that file. Numbered files of other
     ///    tracks are no error.
+    ///
+    /// Once a `.DAT` names the track, its `.EXT` that the source fails to read is
+    /// [`Io`](ReadErrorKind::Io), and one that doesn't decode is
+    /// [`Decode`](ReadErrorKind::Decode), both naming the `.EXT`; the `.DAT`'s cues are not
+    /// used instead.
     pub fn analysis(&self, id: TrackId) -> Result<Option<TrackAnalysis>, ReadError> {
         let Some(track) = self.database.track(id) else {
             return Ok(None);
@@ -315,7 +327,7 @@ impl<S: StickSource> Stick<S> {
             match StickPath::parse(slot_14) {
                 Ok(path) => match read_file(&self.source, &path)? {
                     Some(bytes) => match analysis_in(&path, &bytes, audio) {
-                        Ok(found) => return Ok(Some(found)),
+                        Ok(dat) => return self.with_ext(&path, &dat).map(Some),
                         Err(e) => slot_14_error = Some(e),
                     },
                     None => {
@@ -338,7 +350,7 @@ impl<S: StickSource> Stick<S> {
                     break;
                 };
                 match analysis_in(&path, &bytes, audio) {
-                    Ok(found) => return Ok(Some(found)),
+                    Ok(dat) => return self.with_ext(&path, &dat).map(Some),
                     Err(e) if matches!(e.kind, ReadErrorKind::Decode(_)) => {
                         decode_error.get_or_insert(e);
                     }
@@ -350,6 +362,27 @@ impl<S: StickSource> Stick<S> {
             Some(e) => Err(e),
             None => Ok(None),
         }
+    }
+
+    /// The analysis of the `.DAT` file `dat` at `dat_path`, with its sibling `.EXT` when the
+    /// stick has it.
+    ///
+    /// # Errors
+    ///
+    /// A [`ReadError`] naming the `.EXT`: [`Io`](ReadErrorKind::Io) when the source fails,
+    /// [`Decode`](ReadErrorKind::Decode) when it doesn't decode.
+    fn with_ext(&self, dat_path: &StickPath, dat: &AnlzFile) -> Result<TrackAnalysis, ReadError> {
+        let Some(path) = ext_sibling(dat_path) else {
+            return Ok(TrackAnalysis::from_files(dat, None));
+        };
+        let ext = match read_file(&self.source, &path)? {
+            Some(bytes) => Some(
+                AnlzFile::from_bytes(&bytes)
+                    .map_err(|e| ReadError::new(path.as_str(), ReadErrorKind::Decode(e)))?,
+            ),
+            None => None,
+        };
+        Ok(TrackAnalysis::from_files(dat, ext.as_ref()))
     }
 
     /// What is wrong with the stick, found when it was opened.
@@ -373,19 +406,28 @@ impl<S: StickSource> Stick<S> {
     }
 }
 
-/// The analysis in `bytes`, the `.DAT` file at `path`, if its `PPTH` is `audio`.
+/// The decoded `.DAT` file at `path`, `bytes`, if its `PPTH` is `audio`.
 ///
 /// # Errors
 ///
 /// A [`ReadError`] naming `path`: [`ReadErrorKind::Decode`] when the file doesn't decode,
 /// [`ReadErrorKind::OtherTrack`] when its `PPTH` names another audio file.
-fn analysis_in(path: &StickPath, bytes: &[u8], audio: &str) -> Result<TrackAnalysis, ReadError> {
+fn analysis_in(path: &StickPath, bytes: &[u8], audio: &str) -> Result<AnlzFile, ReadError> {
     let file = AnlzFile::from_bytes(bytes)
         .map_err(|e| ReadError::new(path.as_str(), ReadErrorKind::Decode(e)))?;
     if file.path() != Some(audio) {
         return Err(ReadError::new(path.as_str(), ReadErrorKind::OtherTrack));
     }
-    Ok(TrackAnalysis::from_file(&file))
+    Ok(file)
+}
+
+/// The `.EXT` beside the `.DAT` at `dat`: the same path with the extension `EXT`.
+fn ext_sibling(dat: &StickPath) -> Option<StickPath> {
+    let path = dat.as_str();
+    let name = dat.file_name();
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    let folder = path.strip_suffix(name)?;
+    StickPath::parse(&format!("{folder}{stem}.EXT")).ok()
 }
 
 /// The playlists and folders, in id order, that the walk from the root through folders

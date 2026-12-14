@@ -164,6 +164,69 @@ fn every_tracks_analysis_decodes() {
     }
 }
 
+/// Phrases and extended cues reach `TrackAnalysis` (ADR-025): the tracks with a `PSSI` get
+/// phrases, and the hot cues carry rekordbox's default colours. Counts only.
+#[test]
+fn analyses_carry_phrases_and_extended_cues() {
+    let mut seen = Vec::new();
+    for stick_name in FIXTURES {
+        let Some(stick) = open(stick_name) else {
+            continue;
+        };
+        let (mut with_phrases, mut phrases, mut hot, mut coloured, mut named) = (0, 0, 0, 0, 0);
+        let mut moods: BTreeMap<String, usize> = BTreeMap::new();
+        let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+        let mut slots: BTreeMap<String, usize> = BTreeMap::new();
+        for track in stick.database().tracks() {
+            let Ok(Some(analysis)) = stick.analysis(track.id()) else {
+                continue;
+            };
+            hot += analysis.hot_cues.len();
+            for cue in &analysis.hot_cues {
+                coloured += usize::from(cue.color.is_some());
+                named += usize::from(cue.name.is_some());
+                *slots.entry(format!("{:?}", cue.slot)).or_default() += 1;
+            }
+            named += analysis
+                .memory_cues
+                .iter()
+                .filter(|cue| cue.name.is_some())
+                .count();
+            if let Some(p) = &analysis.phrases {
+                with_phrases += 1;
+                phrases += p.phrases.len();
+                *moods.entry(format!("{:?}", p.mood)).or_default() += 1;
+                for phrase in &p.phrases {
+                    let kind = format!("{:?}", phrase.kind);
+                    *kinds.entry(kind).or_default() += 1;
+                }
+            }
+        }
+        let report = format!(
+            "{stick_name}: {with_phrases} tracks with phrases ({phrases} phrases, moods \
+             {moods:?}, kinds {kinds:?}); {hot} hot cues ({coloured} coloured, slots \
+             {slots:?}); {named} named cues"
+        );
+        eprintln!("{report}");
+        // Every phrase kind is named for its mood.
+        assert!(
+            kinds.keys().all(|kind| !kind.starts_with("Unknown")),
+            "{report}"
+        );
+        // Pinned to the fixtures: (tracks with phrases, phrases, hot cues). Every hot cue
+        // comes from PCO2 with rekordbox's default colour; no fixture names a cue.
+        let expected = match stick_name {
+            "rekordbox-hw1" => (2, 41, 7),
+            "rekordbox-calib16-dedup" => (0, 0, 7),
+            _ => (157, 3877, 163),
+        };
+        assert_eq!((with_phrases, phrases, hot), expected, "{report}");
+        assert_eq!((coloured, named), (hot, 0), "{report}");
+        seen.push(stick_name);
+    }
+    eprintln!("checked {}", seen.join(", "));
+}
+
 #[test]
 fn every_track_of_every_fixture_reads_as_track_info() {
     for stick_name in FIXTURES {

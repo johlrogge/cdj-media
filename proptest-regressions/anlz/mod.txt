@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc d03b79c5e388db7463e2209a5b2d537b17afce0ed86e1d95d28866f61b0f6f47 # shrinks to file = AnlzFile { unknown_header: [], tags: [ExtendedCues(ExtendedCues { list_type: 0, unknown1: 0, header_tail: [], cues: [], body_tail: [] })] }
+cc 69e1e132c215bc8d4b0eb783cf8d32af6164c4a4820d358752e44bb9c5542f5d # shrinks to file = AnlzFile { unknown_header: [], tags: [ExtendedCues(ExtendedCues { list_type: 0, unknown1: 0, header_tail: [], cues: [], body_tail: [] })] }, index = Index(0), value = 0

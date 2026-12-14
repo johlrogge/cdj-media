@@ -842,6 +842,8 @@ fn analysis_reads_back_the_grid_and_cues_as_given() {
         (analysis.beat_grid, analysis.hot_cues, analysis.memory_cues),
         (vec![], vec![], vec![])
     );
+    // The builder's `.EXT` has no `PSSI`.
+    assert_eq!(analysis.phrases, None);
 }
 
 /// The audio path of the analysis tests' track.
@@ -895,6 +897,7 @@ fn found(stick: &Stick<BTreeMap<StickPath, Vec<u8>>>) -> u32 {
         HotCue {
             slot: HotCueSlot::A,
             span: CueSpan::Point(ms),
+            ..
         },
     ] = analysis.hot_cues[..]
     else {
@@ -1021,6 +1024,336 @@ fn a_track_without_analysis_or_no_track_is_none() {
     let stick = analysis_stick("", vec![]);
     assert!(stick.analysis(id(1)).unwrap().is_none());
     assert!(stick.analysis(id(2)).unwrap().is_none());
+}
+
+// --- Extended cues and phrases (ADR-025) ------------------------------------------------
+
+use crate::anlz::{CueListKind, ExtendedCue, ExtendedCues, PhraseEntry, SongStructure, Tag};
+
+/// An `.EXT` whose `PPTH` is the analysis tests' track, with `tags` after it.
+fn ext(tags: Vec<Tag>) -> Vec<u8> {
+    let own = content().as_stick_path().as_str().to_owned();
+    let mut all = vec![Tag::Path(AudioPath::new(own))];
+    all.extend(tags);
+    AnlzFile::new(vec![], all).to_bytes().unwrap()
+}
+
+/// The `.EXT` path numbered `index` in the track's hashed folder.
+fn numbered_ext(index: u16) -> StickPath {
+    AnlzPath::for_content(&content(), index).unwrap().ext()
+}
+
+/// Track 1's analysis, from `ANLZ0000.DAT` (hot cue A at 1 ms) and `ext`, if any.
+fn analysis_with(ext: Option<Vec<u8>>) -> TrackAnalysis {
+    let own = content().as_stick_path().as_str().to_owned();
+    let mut files = vec![(numbered(0), dat(&own, 1))];
+    files.extend(ext.map(|bytes| (numbered_ext(0), bytes)));
+    let stick = analysis_stick("", files);
+    stick.analysis(id(1)).unwrap().expect("an analysis")
+}
+
+fn looped(start: u32, end: u32) -> CueSpan {
+    CueSpan::Loop {
+        start: Millis::new(start),
+        end: Millis::new(end),
+    }
+}
+
+#[test]
+fn cues_come_from_pco2_with_names_colours_loop_sizes_and_slots_d_to_h() {
+    let hot = ExtendedCues::new(
+        CueListKind::Hot,
+        vec![
+            ExtendedCue::hot(HotCueSlot::A, point(100))
+                .with_comment("Intro")
+                .with_color(0x2a, (0xff, 0x00, 0x17)),
+            // All four colour bytes 0: no colour.
+            ExtendedCue::hot(HotCueSlot::E, looped(2_000, 4_000))
+                .with_loop_size(1, 2)
+                .with_color(0, (0, 0, 0)),
+            // An empty comment is no name; a palette index without RGB.
+            ExtendedCue::hot(HotCueSlot::H, point(300))
+                .with_comment("")
+                .with_color(5, (0, 0, 0)),
+        ],
+    );
+    let memory = ExtendedCues::new(
+        CueListKind::Memory,
+        vec![
+            ExtendedCue::memory(point(50))
+                .with_comment("Drop – Björk")
+                .with_color_id(3),
+            ExtendedCue::memory(looped(6_000, 7_000)).with_loop_size(4, 1),
+            // An unquantized loop has no size.
+            ExtendedCue::memory(looped(8_000, 9_000)),
+            ExtendedCue::memory(point(70)).without_comment_field(vec![]),
+        ],
+    );
+    let analysis = analysis_with(Some(ext(vec![
+        Tag::ExtendedCues(hot),
+        Tag::ExtendedCues(memory),
+    ])));
+    assert_eq!(
+        analysis.hot_cues,
+        [
+            HotCue::new(HotCueSlot::A, point(100))
+                .with_name("Intro")
+                .with_color(CueColor::new(0x2a, Some((0xff, 0x00, 0x17)))),
+            HotCue::new(HotCueSlot::E, looped(2_000, 4_000)).with_loop_size(1, 2),
+            HotCue::new(HotCueSlot::H, point(300)).with_color(CueColor::new(5, None)),
+        ]
+    );
+    assert_eq!(
+        analysis.memory_cues,
+        [
+            MemoryCue::new(point(50))
+                .with_name("Drop – Björk")
+                .with_color(3),
+            MemoryCue::new(looped(6_000, 7_000)).with_loop_size(4, 1),
+            MemoryCue::new(looped(8_000, 9_000)),
+            MemoryCue::new(point(70)),
+        ]
+    );
+    assert_eq!(analysis.phrases, None);
+}
+
+#[test]
+fn without_pco2_the_cues_come_from_the_dats_pcob() {
+    // No `.EXT` at all: no error, and no phrases.
+    let analysis = analysis_with(None);
+    assert_eq!(analysis.hot_cues, [HotCue::new(HotCueSlot::A, point(1))]);
+    assert_eq!(analysis.phrases, None);
+    // An `.EXT` without PCO2 or PSSI.
+    let analysis = analysis_with(Some(ext(vec![])));
+    assert_eq!(analysis.hot_cues, [HotCue::new(HotCueSlot::A, point(1))]);
+    assert_eq!(analysis.phrases, None);
+    // A PCO2 of memory cues only: the hot cues still come from the PCOB.
+    let memory = ExtendedCues::new(
+        CueListKind::Memory,
+        vec![ExtendedCue::memory(point(9)).with_comment("M")],
+    );
+    let analysis = analysis_with(Some(ext(vec![Tag::ExtendedCues(memory)])));
+    assert_eq!(analysis.hot_cues, [HotCue::new(HotCueSlot::A, point(1))]);
+    assert_eq!(
+        analysis.memory_cues,
+        [MemoryCue::new(point(9)).with_name("M")]
+    );
+}
+
+#[test]
+fn an_ext_that_does_not_decode_is_an_error_naming_it() {
+    let own = content().as_stick_path().as_str().to_owned();
+    let files = vec![
+        (numbered(0), dat(&own, 1)),
+        (numbered_ext(0), vec![1, 2, 3]),
+    ];
+    let err = analysis_stick("", files).analysis(id(1)).unwrap_err();
+    assert!(matches!(err.kind, ReadErrorKind::Decode(_)), "{err:?}");
+    assert_eq!(err.path, numbered_ext(0).as_str());
+}
+
+#[test]
+fn an_ext_that_fails_to_read_is_an_io_error_naming_it() {
+    /// A stick whose `.EXT` files can't be read.
+    #[derive(Debug)]
+    struct ExtFails(BTreeMap<StickPath, Vec<u8>>);
+    impl StickSource for ExtFails {
+        fn read(&self, path: &StickPath) -> io::Result<Option<Vec<u8>>> {
+            if path.as_str().ends_with(".EXT") {
+                return Err(io::Error::other("bad sector"));
+            }
+            self.0.read(path)
+        }
+    }
+    let own = content().as_stick_path().as_str().to_owned();
+    let fields = TrackFields {
+        file_path: own.clone(),
+        ..TrackFields::default()
+    };
+    let source = BTreeMap::from([
+        (export_pdb_path(), pdb_bytes(vec![track_row(1, fields)])),
+        (numbered(0), dat(&own, 1)),
+    ]);
+    let stick = Stick::open(ExtFails(source)).unwrap();
+    let err = stick.analysis(id(1)).unwrap_err();
+    assert!(matches!(err.kind, ReadErrorKind::Io(_)), "{err:?}");
+    assert_eq!(err.path, numbered_ext(0).as_str());
+}
+
+#[test]
+fn the_ext_is_the_sibling_of_slot_14s_dat() {
+    let own = content().as_stick_path().as_str().to_owned();
+    let sibling = StickPath::parse("/PIONEER/USBANLZ/P000/00000000/ANLZ0000.EXT").unwrap();
+    let hot = ExtendedCues::new(
+        CueListKind::Hot,
+        vec![ExtendedCue::hot(HotCueSlot::B, point(14)).with_comment("Slot 14")],
+    );
+    let files = vec![
+        (StickPath::parse(ELSEWHERE).unwrap(), dat(&own, 1)),
+        (sibling, ext(vec![Tag::ExtendedCues(hot)])),
+        // The hashed folder's `.EXT` is not the chosen `.DAT`'s sibling.
+        (numbered_ext(0), vec![1, 2, 3]),
+    ];
+    let analysis = analysis_stick(ELSEWHERE, files)
+        .analysis(id(1))
+        .unwrap()
+        .expect("an analysis");
+    assert_eq!(
+        analysis.hot_cues,
+        [HotCue::new(HotCueSlot::B, point(14)).with_name("Slot 14")]
+    );
+}
+
+/// The phrases of `structure`, read through a stick.
+fn phrases_of(structure: SongStructure) -> Phrases {
+    let analysis = analysis_with(Some(ext(vec![Tag::SongStructure(structure)])));
+    analysis.phrases.expect("phrases")
+}
+
+/// Entries numbered from 1, a phrase every 32 beats, of `(kind, k1, k2, k3)`.
+fn entries(kinds: &[(u16, u8, u8, u8)]) -> Vec<PhraseEntry> {
+    (1..)
+        .zip(kinds)
+        .map(|(i, &(kind, k1, k2, k3))| {
+            PhraseEntry::new(i, 1 + 32 * (i - 1), kind).with_flags(k1, k2, k3)
+        })
+        .collect()
+}
+
+fn kinds(phrases: &Phrases) -> Vec<PhraseKind> {
+    phrases.phrases.iter().map(|p| p.kind).collect()
+}
+
+#[test]
+fn high_mood_phrases_take_their_variant_from_k1_k2_and_k3() {
+    let structure = SongStructure::new(
+        1,
+        0,
+        400,
+        entries(&[
+            (1, 1, 0, 0),
+            (1, 0, 0, 0),
+            (2, 0, 0, 0),
+            (2, 0, 0, 1),
+            (2, 0, 1, 0),
+            (3, 0, 0, 0),
+            (5, 1, 0, 0),
+            (5, 0, 0, 0),
+            (6, 1, 0, 0),
+            (6, 0, 0, 0),
+            (4, 0, 0, 0),
+        ]),
+    );
+    let phrases = phrases_of(structure);
+    assert_eq!((phrases.mood, phrases.bank), (Mood::High, Bank::Default));
+    assert_eq!(phrases.end_beat, 400);
+    use PhraseKind::*;
+    assert_eq!(
+        kinds(&phrases),
+        [
+            Intro(1),
+            Intro(2),
+            Up(1),
+            Up(2),
+            Up(3),
+            Down,
+            Chorus(1),
+            Chorus(2),
+            Outro(1),
+            Outro(2),
+            Unknown(4),
+        ]
+    );
+}
+
+#[test]
+fn mid_and_low_mood_phrases_map_by_kind() {
+    let all: Vec<(u16, u8, u8, u8)> = (0..=11).map(|kind| (kind, 0, 0, 0)).collect();
+    use PhraseKind::*;
+    let mid = phrases_of(SongStructure::new(2, 0, 400, entries(&all)));
+    assert_eq!(mid.mood, Mood::Mid);
+    assert_eq!(
+        kinds(&mid),
+        [
+            Unknown(0),
+            Intro(1),
+            Verse(1),
+            Verse(2),
+            Verse(3),
+            Verse(4),
+            Verse(5),
+            Verse(6),
+            Bridge,
+            Chorus(1),
+            Outro(1),
+            Unknown(11),
+        ]
+    );
+    let low = phrases_of(SongStructure::new(3, 0, 400, entries(&all)));
+    assert_eq!(low.mood, Mood::Low);
+    assert_eq!(
+        kinds(&low),
+        [
+            Unknown(0),
+            Intro(1),
+            Verse(1),
+            Verse(1),
+            Verse(1),
+            Verse(2),
+            Verse(2),
+            Verse(2),
+            Bridge,
+            Chorus(1),
+            Outro(1),
+            Unknown(11),
+        ]
+    );
+    // An unknown mood leaves every kind unknown.
+    let other = phrases_of(SongStructure::new(7, 0, 400, entries(&all[..2])));
+    assert_eq!(other.mood, Mood::Unknown(7));
+    assert_eq!(kinds(&other), [Unknown(0), Unknown(1)]);
+}
+
+#[test]
+fn phrases_carry_their_beat_and_fill_in_and_the_bank_is_named() {
+    let structure = SongStructure::new(
+        2,
+        3,
+        96,
+        vec![
+            PhraseEntry::new(1, 1, 1).with_fill(1, 28),
+            // A fill beat without the fill flag is no fill-in.
+            PhraseEntry::new(2, 33, 9).with_fill(0, 60),
+        ],
+    );
+    assert_eq!(
+        phrases_of(structure),
+        Phrases::new(
+            Mood::Mid,
+            Bank::Hot,
+            96,
+            vec![
+                Phrase::new(1, PhraseKind::Intro(1), Some(28)),
+                Phrase::new(33, PhraseKind::Chorus(1), None),
+            ],
+        )
+    );
+    let banks = [
+        Bank::Default,
+        Bank::Cool,
+        Bank::Natural,
+        Bank::Hot,
+        Bank::Subtle,
+        Bank::Warm,
+        Bank::Vivid,
+        Bank::Club1,
+        Bank::Club2,
+        Bank::Unknown(9),
+    ];
+    for (raw, bank) in (0..).zip(banks) {
+        let phrases = phrases_of(SongStructure::new(1, raw, 0, vec![]));
+        assert_eq!(phrases.bank, bank, "bank {raw}");
+    }
 }
 
 /// What the builder can't write: dangling names, a date that is no date, and a path that

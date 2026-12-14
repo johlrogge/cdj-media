@@ -12,9 +12,10 @@
 //! Tags follow from offset `len_header` and tile the rest of the file exactly. See
 //! [`Tag`] for the tag framing.
 //!
-//! `PPTH`, `PQTZ`, `PCOB`, `PWAV`, `PWV2` and `PWV3` are decoded into [`AudioPath`],
-//! [`BeatGrid`], [`CueList`], [`WaveformPreview`], [`TinyWaveformPreview`] and
-//! [`WaveformDetail`] (see ADR-004); every other tag is kept as a [`RawTag`].
+//! `PPTH`, `PQTZ`, `PCOB`, `PWAV`, `PWV2`, `PWV3`, `PCO2` and `PSSI` are decoded into
+//! [`AudioPath`], [`BeatGrid`], [`CueList`], [`WaveformPreview`], [`TinyWaveformPreview`],
+//! [`WaveformDetail`], [`ExtendedCues`] and [`SongStructure`] (see ADR-004 and ADR-025);
+//! every other tag is kept as a [`RawTag`].
 //! [`AnlzFile::track_dat`] builds a whole `.DAT` file from typed values, and
 //! [`AnlzFile::track_ext`] the Phase 1 part of an `.EXT` file.
 
@@ -22,14 +23,18 @@ mod beat_grid;
 mod cues;
 pub(crate) mod defaults;
 mod envelope;
+mod extended_cues;
 mod path;
+mod song_structure;
 mod tag;
 mod waveform;
 
 pub use beat_grid::{Beat, BeatGrid, ConstantGrid};
 pub use cues::{Cue, CueList, CueListKind, CueSpan, HotCueSlot};
 pub use envelope::{Bands, Envelope};
+pub use extended_cues::{ExtendedCue, ExtendedCues};
 pub use path::AudioPath;
+pub use song_structure::{PhraseEntry, SongStructure};
 pub use tag::{FourCc, RawTag, Tag};
 pub use waveform::{
     PREVIEW_COLUMNS, TINY_PREVIEW_COLUMNS, TinyWaveformPreview, WaveformDetail, WaveformPreview,
@@ -193,6 +198,33 @@ impl AnlzFile {
     pub fn waveform_detail(&self) -> Option<&WaveformDetail> {
         self.tags.iter().find_map(|tag| match tag {
             Tag::WaveformDetail(detail) => Some(detail),
+            _ => None,
+        })
+    }
+
+    /// The extended hot cues: the first `PCO2` tag whose kind is [`CueListKind::Hot`]. Real
+    /// `.EXT` files have one.
+    pub fn extended_hot_cues(&self) -> Option<&ExtendedCues> {
+        self.extended_cue_list(CueListKind::Hot)
+    }
+
+    /// The extended memory points: the first `PCO2` tag whose kind is
+    /// [`CueListKind::Memory`]. Real `.EXT` files have one.
+    pub fn extended_memory_cues(&self) -> Option<&ExtendedCues> {
+        self.extended_cue_list(CueListKind::Memory)
+    }
+
+    /// The phrase analysis: the first `PSSI` tag. `.EXT` files of analysed tracks have one.
+    pub fn song_structure(&self) -> Option<&SongStructure> {
+        self.tags.iter().find_map(|tag| match tag {
+            Tag::SongStructure(structure) => Some(structure),
+            _ => None,
+        })
+    }
+
+    fn extended_cue_list(&self, kind: CueListKind) -> Option<&ExtendedCues> {
+        self.tags.iter().find_map(|tag| match tag {
+            Tag::ExtendedCues(cues) if cues.kind() == kind => Some(cues),
             _ => None,
         })
     }
@@ -493,6 +525,62 @@ mod tests {
         );
         assert_eq!(file.hot_cues().unwrap().kind(), CueListKind::Hot);
         assert_eq!(file.memory_cues().unwrap().kind(), CueListKind::Memory);
+    }
+
+    /// A PCO2 header by hand: `type`, `count`, `unknown1` 0.
+    fn pco2_header(kind: u32, count: u16) -> Vec<u8> {
+        [&kind.to_be_bytes()[..], &count.to_be_bytes(), &[0, 0]].concat()
+    }
+
+    /// A 44-byte PCP2 entry by hand: hot cue `slot`, a point at `ms`, `len_comment` 0.
+    fn pcp2_point(slot: u32, ms: u32) -> Vec<u8> {
+        let body = [
+            &[1, 0, 3, 0xe8][..],
+            &ms.to_be_bytes(),
+            &u32::MAX.to_be_bytes(),
+            &[0, 1, 0, 0, 0, 0, 0, 0],
+            &[0; 4],
+            &[0; 4],
+        ]
+        .concat();
+        tag_bytes(b"PCP2", &slot.to_be_bytes(), &body)
+    }
+
+    #[test]
+    fn extended_cue_lists_decode_typed_and_are_chosen_by_kind() {
+        let bytes = file_bytes(
+            &UNKNOWN,
+            &[
+                tag_bytes(b"PCO2", &pco2_header(0, 1), &pcp2_point(0, 700)),
+                tag_bytes(b"PCO2", &pco2_header(1, 1), &pcp2_point(4, 9)),
+            ],
+        );
+        let file = AnlzFile::from_bytes(&bytes).unwrap();
+        assert_eq!(file.to_bytes().unwrap(), bytes);
+        assert!(
+            file.tags()
+                .iter()
+                .all(|tag| matches!(tag, Tag::ExtendedCues(_)))
+        );
+        let hot = file.extended_hot_cues().expect("hot cues");
+        assert_eq!(hot.cues()[0].hot_cue(), Some(HotCueSlot::D));
+        let memory = file.extended_memory_cues().expect("memory cues");
+        assert_eq!(memory.cues()[0].hot_cue(), None);
+        let empty = AnlzFile::new(vec![], vec![]);
+        assert!(empty.extended_hot_cues().is_none() && empty.extended_memory_cues().is_none());
+    }
+
+    #[test]
+    fn song_structures_decode_typed() {
+        let structure = SongStructure::new(2, 0, 64, vec![PhraseEntry::new(1, 1, 9)]);
+        let file = AnlzFile::new(
+            UNKNOWN.to_vec(),
+            vec![Tag::SongStructure(structure.clone())],
+        );
+        let decoded = AnlzFile::from_bytes(&file.to_bytes().unwrap()).unwrap();
+        assert_eq!(decoded.song_structure(), Some(&structure));
+        assert_eq!(decoded, file);
+        assert!(AnlzFile::new(vec![], vec![]).song_structure().is_none());
     }
 
     #[test]
@@ -886,7 +974,7 @@ mod tests {
     fn untyped_fourcc() -> impl Strategy<Value = FourCc> {
         prop_oneof![
             Just(FourCc::PVBR),
-            Just(FourCc::PCO2),
+            Just(FourCc::PQT2),
             Just(FourCc::new(*b"PCPT")),
             any::<[u8; 4]>()
                 .prop_map(FourCc::new)
@@ -1055,13 +1143,120 @@ mod tests {
             })
     }
 
+    /// An extended cue in one of the shapes decoding gives back: no comment field (then at
+    /// most 3 stray bytes), a comment without colour (then at most 3 stray bytes), or a
+    /// comment and a colour (then any tail).
+    fn extended_cue() -> impl Strategy<Value = ExtendedCue> {
+        (
+            (
+                prop_oneof![
+                    4 => enum_value().prop_map(HotCueSlot::from_u32),
+                    1 => enum_value().prop_map(|v| Some(HotCueSlot::Other(v))),
+                ],
+                span(),
+            ),
+            (
+                any::<[u8; 3]>(),
+                any::<[u8; 7]>(),
+                any::<u8>(),
+                any::<u16>(),
+                any::<u16>(),
+            ),
+            (
+                0u8..3,
+                proptest::option::of(any::<String>()),
+                any::<[u8; 4]>(),
+                tail(),
+                vec(any::<u8>(), 0..4),
+                tail(),
+            ),
+        )
+            .prop_map(
+                |((slot, span), (u1, u2, color_id, n, d), (shape, comment, c, ht, short, bt))| {
+                    let cue = match slot {
+                        Some(slot) => ExtendedCue::hot(slot, span),
+                        None => ExtendedCue::memory(span),
+                    }
+                    .with_unknowns(u1, u2)
+                    .with_color_id(color_id)
+                    .with_loop_size(n, d)
+                    .with_header_tail(ht);
+                    let cue = match comment {
+                        Some(comment) => cue.with_comment(comment),
+                        None => cue,
+                    };
+                    match shape {
+                        0 => cue.without_comment_field(short),
+                        1 => cue.with_body_tail(short),
+                        _ => cue.with_color(c[0], (c[1], c[2], c[3])).with_body_tail(bt),
+                    }
+                },
+            )
+    }
+
+    fn extended_cues_tag() -> impl Strategy<Value = Tag> {
+        (
+            enum_value().prop_map(CueListKind::from_u32),
+            any::<u16>(),
+            tail(),
+            vec(extended_cue(), 0..4),
+            tail(),
+        )
+            .prop_map(|(kind, u1, ht, cues, bt)| {
+                Tag::ExtendedCues(
+                    ExtendedCues::new(kind, cues)
+                        .with_unknown1(u1)
+                        .with_header_tail(ht)
+                        .with_body_tail(bt),
+                )
+            })
+    }
+
+    fn phrase_entry() -> impl Strategy<Value = PhraseEntry> {
+        (
+            (any::<u16>(), any::<u16>(), any::<u16>()),
+            (any::<u8>(), any::<u8>(), any::<u8>()),
+            (any::<u8>(), any::<u16>(), any::<u16>(), any::<u16>()),
+            (any::<u8>(), any::<u16>(), any::<[u8; 5]>()),
+        )
+            .prop_map(
+                |((index, beat, kind), (k1, k2, k3), (b, b2, b3, b4), (fill, fill_beat, u))| {
+                    PhraseEntry::new(index, beat, kind)
+                        .with_flags(k1, k2, k3)
+                        .with_beats(b, b2, b3, b4)
+                        .with_fill(fill, fill_beat)
+                        .with_unknown(u)
+                },
+            )
+    }
+
+    fn song_structure_tag() -> impl Strategy<Value = Tag> {
+        (
+            (any::<u16>(), any::<u8>(), any::<u16>()),
+            (any::<[u8; 6]>(), any::<[u8; 2]>(), any::<u8>()),
+            tail(),
+            vec(phrase_entry(), 0..24),
+            tail(),
+        )
+            .prop_map(|((mood, bank, end), (u2, u3, u4), ht, entries, bt)| {
+                Tag::SongStructure(
+                    SongStructure::new(mood, bank, end, entries)
+                        .with_unknowns(u2, u3, u4)
+                        .with_header_tail(ht)
+                        .with_body_tail(bt),
+                )
+            })
+    }
+
     fn tag() -> impl Strategy<Value = Tag> {
         prop_oneof![
+            song_structure_tag(),
             raw_tag(),
             path_tag(),
             beat_grid_tag(),
             cue_list_tag(),
             waveform_tag(),
+            extended_cues_tag(),
         ]
     }
 

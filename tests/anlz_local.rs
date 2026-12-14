@@ -8,8 +8,8 @@ use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 
 use cdj_media::anlz::{
-    AnlzFile, AudioPath, BeatGrid, Cue, CueList, CueListKind, CueSpan, FourCc, HotCueSlot, Tag,
-    TinyWaveformPreview, WaveformDetail, WaveformPreview,
+    AnlzFile, AudioPath, BeatGrid, Cue, CueList, CueListKind, CueSpan, ExtendedCue, FourCc,
+    HotCueSlot, Tag, TinyWaveformPreview, WaveformDetail, WaveformPreview,
 };
 use cdj_media::encoding::Millis;
 use cdj_media::pdb::{Database, Pdb};
@@ -768,6 +768,272 @@ fn ext_prefixes_rebuild_identically() {
         [(ExtRebuild::Identical, 6)].into(),
         "rekordbox-hw1"
     );
+}
+
+/// The rekordbox exports whose `.EXT` files carry `PCO2` and `PSSI` (ADR-025).
+const EXT_FIXTURES: [&str; 4] = [
+    "real-stick",
+    "rekordbox-hw1",
+    "rekordbox-calib16-dedup",
+    "rekordbox-ronas",
+];
+
+/// Every `.EXT` file of `fixture`, decoded and checked to re-encode identically, or `None`
+/// when the fixture is missing.
+fn ext_files(fixture: &str) -> Option<Vec<AnlzFile>> {
+    let dir = common::local_fixture(&format!("{fixture}/PIONEER/USBANLZ"))?;
+    let files: Vec<AnlzFile> = anlz_files(&dir)
+        .into_iter()
+        .filter(|(_, ext)| ext == "EXT")
+        .map(|(path, _)| {
+            let bytes = std::fs::read(&path).expect("read");
+            let file = AnlzFile::from_bytes(&bytes)
+                .unwrap_or_else(|e| panic!("{fixture}: an .EXT does not decode: {e}"));
+            let encoded = file.to_bytes().expect("encodes");
+            assert!(encoded == bytes, "{fixture}: an .EXT does not round-trip");
+            file
+        })
+        .collect();
+    assert!(!files.is_empty(), "{fixture}: no .EXT files");
+    Some(files)
+}
+
+/// Length of a `PCP2` entry, from its fields.
+fn pcp2_len(cue: &ExtendedCue) -> usize {
+    let comment = cue
+        .comment()
+        .map_or(0, |text| (text.encode_utf16().count() + 1) * 2);
+    0x28 + cue.header_tail().len()
+        + if cue.has_comment_field() { 4 } else { 0 }
+        + comment
+        + if cue.color_code().is_some() { 4 } else { 0 }
+        + cue.body_tail().len()
+}
+
+/// The `PCO2` survey of one stick, counts only.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Pco2Survey {
+    ext_files: usize,
+    /// `(hot lists, memory lists)`.
+    lists: (usize, usize),
+    /// `(hot cues, memory cues)`.
+    cues: (usize, usize),
+    /// Entry length → entries.
+    lengths: BTreeMap<usize, usize>,
+    /// Hot cue slot → entries.
+    slots: BTreeMap<String, usize>,
+    comments: usize,
+    loops: usize,
+    loop_sizes: usize,
+    color_ids: usize,
+    /// `(slot, color_code, rgb)` of hot cues → entries.
+    hot_colors: BTreeMap<HotColor, usize>,
+}
+
+/// A hot cue's slot, `color_code` and RGB.
+type HotColor = (String, Option<u8>, Option<(u8, u8, u8)>);
+
+fn pco2_survey(files: &[AnlzFile]) -> Pco2Survey {
+    let mut s = Pco2Survey {
+        ext_files: files.len(),
+        ..Pco2Survey::default()
+    };
+    for file in files {
+        for tag in file.tags() {
+            match tag {
+                Tag::Raw(raw) if raw.fourcc() == FourCc::PCO2 => panic!("PCO2 decoded as Raw"),
+                Tag::ExtendedCues(list) => {
+                    let hot = list.kind() == CueListKind::Hot;
+                    if hot {
+                        s.lists.0 += 1;
+                        s.cues.0 += list.cues().len();
+                    } else {
+                        s.lists.1 += 1;
+                        s.cues.1 += list.cues().len();
+                    }
+                    for cue in list.cues() {
+                        *s.lengths.entry(pcp2_len(cue)).or_default() += 1;
+                        let slot = format!("{:?}", cue.hot_cue());
+                        *s.slots.entry(slot.clone()).or_default() += 1;
+                        s.comments += usize::from(cue.comment().is_some_and(|c| !c.is_empty()));
+                        s.loops += usize::from(matches!(cue.span(), CueSpan::Loop { .. }));
+                        s.loop_sizes += usize::from(cue.loop_numerator() != 0);
+                        s.color_ids += usize::from(cue.color_id() != 0);
+                        if hot {
+                            *s.hot_colors
+                                .entry((slot, cue.color_code(), cue.color_rgb()))
+                                .or_default() += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    s
+}
+
+/// Every `PCO2` of the four rekordbox exports decodes typed and re-encodes byte for byte
+/// (ADR-025). Counts only.
+#[test]
+fn pco2_tags_decode_and_round_trip() {
+    let mut surveys = BTreeMap::new();
+    for fixture in EXT_FIXTURES {
+        let Some(files) = ext_files(fixture) else {
+            continue;
+        };
+        let survey = pco2_survey(&files);
+        eprintln!("{fixture}: {survey:?}");
+        // One PCO2 of each kind per `.EXT` (ADR-025).
+        assert_eq!(
+            survey.lists,
+            (survey.ext_files, survey.ext_files),
+            "{fixture}: {survey:?}"
+        );
+        // No fixture has comments, loops, quantized sizes or memory colours (ADR-025).
+        assert_eq!(
+            (
+                survey.comments,
+                survey.loops,
+                survey.loop_sizes,
+                survey.color_ids
+            ),
+            (0, 0, 0, 0),
+            "{fixture}: {survey:?}"
+        );
+        // rekordbox's default hot-cue colours by slot, with `color_code` 0. (ADR-025 lists A
+        // and B the other way round.)
+        let default_rgb = |slot: &str| match slot {
+            "Some(A)" => Some((0xff, 0x00, 0x17)),
+            "Some(B)" => Some((0x00, 0xc4, 0xff)),
+            "Some(C)" => Some((0x33, 0xff, 0x00)),
+            _ => None,
+        };
+        for (slot, code, rgb) in survey.hot_colors.keys() {
+            assert_eq!(
+                (*code, *rgb),
+                (Some(0), default_rgb(slot)),
+                "{fixture}: {slot}"
+            );
+        }
+        let entries = |lengths: &[(usize, usize)]| -> BTreeMap<usize, usize> {
+            lengths.iter().copied().collect()
+        };
+        let expected = match fixture {
+            "real-stick" => (826, (163, 436), entries(&[(44, 1), (88, 598)])),
+            "rekordbox-hw1" => (6, (7, 15), entries(&[(88, 22)])),
+            "rekordbox-calib16-dedup" => (16, (7, 8), entries(&[(88, 15)])),
+            _ => (4, (2, 3), entries(&[(88, 5)])),
+        };
+        assert_eq!(
+            (survey.ext_files, survey.cues, survey.lengths.clone()),
+            expected,
+            "{fixture}: {survey:?}"
+        );
+        surveys.insert(fixture, survey);
+    }
+    eprintln!("surveyed {} fixtures", surveys.len());
+}
+
+/// The `PSSI` survey of one stick, counts only.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct PssiSurvey {
+    tags: usize,
+    /// Tags whose entries are numbered 1 to n in order.
+    consecutive: usize,
+    moods: BTreeMap<u16, usize>,
+    banks: BTreeMap<u8, usize>,
+    /// `(mood, kind)` → phrases.
+    kinds: BTreeMap<(u16, u16), usize>,
+    /// `(kind, k1, k2, k3)` of high-mood phrases → phrases.
+    high_flags: BTreeMap<(u16, u8, u8, u8), usize>,
+    /// Phrases with a fill-in.
+    fills: usize,
+    phrases: usize,
+}
+
+fn pssi_survey(files: &[AnlzFile]) -> PssiSurvey {
+    let mut s = PssiSurvey::default();
+    for file in files {
+        for tag in file.tags() {
+            if let Tag::Raw(raw) = tag {
+                assert_ne!(raw.fourcc(), FourCc::PSSI, "PSSI decoded as Raw");
+            }
+        }
+        let Some(structure) = file.song_structure() else {
+            continue;
+        };
+        s.tags += 1;
+        let entries = structure.entries();
+        let indexes: Vec<u16> = entries.iter().map(|e| e.index()).collect();
+        let expected: Vec<u16> = (1..).take(entries.len()).collect();
+        s.consecutive += usize::from(!entries.is_empty() && indexes == expected);
+        *s.moods.entry(structure.mood()).or_default() += 1;
+        *s.banks.entry(structure.bank()).or_default() += 1;
+        for entry in entries {
+            s.phrases += 1;
+            s.fills += usize::from(entry.fill() != 0);
+            *s.kinds.entry((structure.mood(), entry.kind())).or_default() += 1;
+            if structure.mood() == 1 {
+                let flags = (entry.kind(), entry.k1(), entry.k2(), entry.k3());
+                *s.high_flags.entry(flags).or_default() += 1;
+            }
+        }
+    }
+    s
+}
+
+/// Every `PSSI` of the four rekordbox exports decodes typed and unmasked, and re-encodes
+/// byte for byte (ADR-025): entries numbered 1 to n and a mood of 1 to 3. Counts only.
+#[test]
+fn pssi_tags_decode_unmasked_and_round_trip() {
+    let mut report = Vec::new();
+    for fixture in EXT_FIXTURES {
+        let Some(files) = ext_files(fixture) else {
+            continue;
+        };
+        let survey = pssi_survey(&files);
+        eprintln!("{fixture}: {survey:?}");
+        assert_eq!(survey.consecutive, survey.tags, "{fixture}: {survey:?}");
+        assert!(
+            survey.moods.keys().all(|mood| (1..=3).contains(mood)),
+            "{fixture}: {survey:?}"
+        );
+        // Every kind is one of the mood's table (ADR-025), and in high mood the flags take
+        // only the values that pick a variant: k1 0 or 1; k2/k3 00, 01 or 10 for Up.
+        let in_table = |&(mood, kind): &(u16, u16)| match mood {
+            1 => [1, 2, 3, 5, 6].contains(&kind),
+            _ => (1..=10).contains(&kind),
+        };
+        assert!(survey.kinds.keys().all(in_table), "{fixture}: {survey:?}");
+        assert!(
+            survey
+                .high_flags
+                .keys()
+                .all(|&(kind, k1, k2, k3)| k1 <= 1 && (kind != 2 || (k2, k3) != (1, 1))),
+            "{fixture}: {survey:?}"
+        );
+        // (tags, moods, banks, phrases, fills), pinned to the fixtures.
+        let moods = |m: &[(u16, usize)]| -> BTreeMap<u16, usize> { m.iter().copied().collect() };
+        let expected = match fixture {
+            "real-stick" => (157, moods(&[(1, 101), (2, 52), (3, 4)]), 3877, 247),
+            "rekordbox-hw1" => (2, moods(&[(1, 1), (2, 1)]), 41, 7),
+            _ => (0, moods(&[]), 0, 0),
+        };
+        assert_eq!(
+            (
+                survey.tags,
+                survey.moods.clone(),
+                survey.phrases,
+                survey.fills
+            ),
+            expected,
+            "{fixture}: {survey:?}"
+        );
+        assert!(survey.banks.keys().all(|&bank| bank == 0), "{fixture}");
+        report.push(fixture);
+    }
+    eprintln!("surveyed {}", report.join(", "));
 }
 
 /// Distribution of one field's values.
