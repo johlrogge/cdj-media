@@ -73,6 +73,23 @@ string offsets, all of them pointing at empty strings. Meaning unknown.
   writes `exportExt.pdb` only if some track has a tag. Exports without tags stay byte-identical.
 - **`NewTrack::message`:** joins the writer. `TrackFields` already has the slot.
 
+### Writer findings (2026-12-14)
+
+- **Heap footprint:** a tag row takes its length rounded up to 4, plus 8 bytes.
+- **Write order:** rekordbox writes table 7 first, then 3, then 4.
+  - Table 7's page has sequence 1, the tags page 2 and the links page 3.
+  - The empty-candidate pages go to 7, 3 and 4 in that order.
+  - The generic writer takes this from the schema (`WRITE_ORDER`, `FIRST_DATA_SEQUENCE`).
+    `export.pdb` keeps its type order.
+- **Rows** are written as each category followed by its tags, in position order, then each
+  link once, by track.
+- **Gate result:** hw1's file, rebuilt through the public API, is byte-identical to rekordbox's
+  page for page once tag ids are mapped. The header `sequence` is the one exception: ours is the
+  highest page sequence + 1, as in `export.pdb`. rekordbox's offset varies by export (+2 to +6),
+  and the difference is accepted.
+- **Edited files:** on real-stick, rekordbox rewrote rows in place (76 slots, 24 present), so row
+  order and `index_shift` follow the edit history. The rows match as a set.
+
 ## Why
 
 - MDMA wants to read tags now, and build tagged test sticks in memory. A test-only writer

@@ -134,6 +134,13 @@ pub(crate) enum Transaction {
 ///   do not fit the page, and the errors of [`page_sizes`] and the rows' `encode`;
 /// - [`EncodeError::ValueOutOfRange`] when a recorded transaction does not have one
 ///   `tranrf` per row group, or an `index_shift` does not fit.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the file writer builds pages with build_typed_page"
+    )
+)]
 pub(crate) fn build_data_page(
     len_page: usize,
     table: ExportTable,
@@ -141,21 +148,37 @@ pub(crate) fn build_data_page(
     links: PageLinks,
     transaction: &Transaction,
 ) -> Result<Page, EncodeError> {
+    build_typed_page(len_page, table.to_u32(), rows, links, transaction)
+}
+
+/// [`build_data_page`] for the typed rows of any [`Schema`]: a data page of type
+/// `page_type`, each row with an `index_shift` getting [`index_shift_for_slot`] of its slot.
+///
+/// # Errors
+///
+/// As for [`build_data_page`].
+pub(crate) fn build_typed_page<R: PageRow>(
+    len_page: usize,
+    page_type: u32,
+    rows: Vec<R>,
+    links: PageLinks,
+    transaction: &Transaction,
+) -> Result<Page, EncodeError> {
     let rows = rows
         .into_iter()
         .enumerate()
         .map(|(slot, row)| {
-            let row = match row.index_shift() {
-                Some(_) => row.with_index_shift(index_shift_for_slot(slot)?),
+            let row = match row.shift() {
+                Some(_) => row.with_shift(index_shift_for_slot(slot)?),
                 None => row,
             };
             Ok(HeapRow {
-                footprint: row.heap_footprint()?,
-                bytes: row.encode()?,
+                footprint: row.footprint()?,
+                bytes: row.bytes()?,
             })
         })
         .collect::<Result<_, EncodeError>>()?;
-    build_page(len_page, table.to_u32(), rows, links, transaction)
+    build_page(len_page, page_type, rows, links, transaction)
 }
 
 /// A row as the page builder places it: its bytes and the heap bytes it takes before the
@@ -248,9 +271,21 @@ fn all_present(group: &[u16]) -> u16 {
 /// [`EncodeError::LengthOverflow`] (`"pdb page heap"`) for a row that does not fit even an
 /// empty page, and the errors of the rows' `encode`.
 pub(crate) fn pack(len_page: usize, rows: &[ExportRow]) -> Result<Vec<usize>, EncodeError> {
+    pack_rows(len_page, rows)
+}
+
+/// [`pack`] for the typed rows of any [`Schema`].
+///
+/// # Errors
+///
+/// As for [`pack`].
+pub(crate) fn pack_rows<R: PageRow>(
+    len_page: usize,
+    rows: &[R],
+) -> Result<Vec<usize>, EncodeError> {
     let footprints = rows
         .iter()
-        .map(ExportRow::heap_footprint)
+        .map(PageRow::footprint)
         .collect::<Result<Vec<_>, _>>()?;
     pack_footprints(len_page, &footprints)
 }
@@ -287,9 +322,11 @@ pub(crate) fn pack_footprints(
 
 mod file;
 mod fixed;
+mod schema;
 
-pub(crate) use file::write_pdb;
+pub(crate) use file::{write_file, write_pdb};
 pub(crate) use fixed::default_colors;
+pub(crate) use schema::{ExtRow, ExtSchema, PageRow, Schema};
 mod index;
 #[cfg(test)]
 mod local;
