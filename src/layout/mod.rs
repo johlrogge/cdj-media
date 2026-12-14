@@ -12,7 +12,8 @@
 //!   id: what the artwork row holds.
 //! - [`ContentPathAllocator`]: makes the content paths of one stick distinct, as FAT32
 //!   compares them (ADR-010).
-//! - [`export_pdb_path`]: where `export.pdb` goes.
+//! - [`export_pdb_path`]: where `export.pdb` goes, and [`export_ext_pdb_path`] where
+//!   `exportExt.pdb` goes.
 //! - [`audio_path_tag`]: the `PPTH` tag of the analysis files, which repeats the file path.
 
 mod allocator;
@@ -34,6 +35,11 @@ pub fn export_pdb_path() -> StickPath {
     StickPath::parse("/PIONEER/rekordbox/export.pdb").expect("a valid stick path")
 }
 
+/// The path of the My Tags database, `/PIONEER/rekordbox/exportExt.pdb` (ADR-023).
+pub fn export_ext_pdb_path() -> StickPath {
+    StickPath::parse("/PIONEER/rekordbox/exportExt.pdb").expect("a valid stick path")
+}
+
 /// The `PPTH` tag of a track's analysis files (`.DAT` and `.EXT`): the track's audio file
 /// path, `file_path`, verbatim, so it equals the track row's file path (slot 20).
 ///
@@ -46,6 +52,15 @@ pub fn audio_path_tag(file_path: &ContentPath) -> AudioPath {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_databases_lie_in_pioneer_rekordbox() {
+        assert_eq!(export_pdb_path().as_str(), "/PIONEER/rekordbox/export.pdb");
+        assert_eq!(
+            export_ext_pdb_path().as_str(),
+            "/PIONEER/rekordbox/exportExt.pdb"
+        );
+    }
 
     #[test]
     fn the_ppth_tag_holds_the_audio_file_path() {

@@ -2,7 +2,7 @@ use super::*;
 use crate::anlz::{AnlzFile, Bands, Beat, ConstantGrid, CueList, Envelope, FourCc};
 use crate::encoding::BeatInBar;
 use crate::layout::{AnlzPath, ArtworkPath, audio_path_tag};
-use crate::pdb::{ArtworkId, Pdb, PlaylistId};
+use crate::pdb::{ArtworkId, ExtDatabase, Pdb, PlaylistId};
 
 /// Where rekordbox puts the database.
 const EXPORT_PDB: &str = "/PIONEER/rekordbox/export.pdb";
@@ -350,6 +350,139 @@ fn the_message_reaches_the_row_and_an_empty_one_changes_nothing() {
     assert!(
         built == unset.build().unwrap(),
         "an empty message changed the export"
+    );
+}
+
+fn my_tag(category: &str, name: &str) -> MyTagName {
+    MyTagName {
+        category: category.into(),
+        name: name.into(),
+    }
+}
+
+/// The export's `exportExt.pdb`, loaded.
+fn ext_database(export: &Export) -> ExtDatabase {
+    let bytes = export
+        .file(&export_ext_pdb_path())
+        .expect("an exportExt.pdb");
+    ExtDatabase::from_pdb(&Pdb::from_bytes(bytes).expect("decodes")).expect("loads")
+}
+
+/// Issue #8: My Tags reach `exportExt.pdb`, names found or inserted in first-seen order.
+#[test]
+fn my_tags_reach_export_ext_pdb() {
+    let mut builder = ExportBuilder::new(date());
+    let a = builder
+        .add_track(NewTrack {
+            my_tags: vec![
+                my_tag("Genre", "Techno"),
+                my_tag("Mood", "Dark"),
+                my_tag("Genre", "House"),
+            ],
+            ..track("A", "B", "a.aiff")
+        })
+        .unwrap();
+    let untagged = builder.add_track(track("A", "B", "b.aiff")).unwrap();
+    let c = builder
+        .add_track(NewTrack {
+            my_tags: vec![my_tag("Mood", "Dark"), my_tag("Genre", "Acid")],
+            ..track("A", "B", "c.aiff")
+        })
+        .unwrap();
+    let export = builder.build().unwrap();
+    let ext = ext_database(&export);
+    let names = |id| -> Vec<(String, String)> {
+        ext.tags_of(id)
+            .into_iter()
+            .map(|t| {
+                let category = ext.category_of(t).unwrap().name().to_owned();
+                (category, t.name().to_owned())
+            })
+            .collect()
+    };
+    let pair = |c: &str, n: &str| (c.to_owned(), n.to_owned());
+    // By category position, then tag position: first seen first.
+    assert_eq!(
+        names(a),
+        [
+            pair("Genre", "Techno"),
+            pair("Genre", "House"),
+            pair("Mood", "Dark")
+        ]
+    );
+    assert_eq!(names(untagged), []);
+    assert_eq!(names(c), [pair("Genre", "Acid"), pair("Mood", "Dark")]);
+    let categories: Vec<&str> = ext.categories().map(|c| c.name()).collect();
+    assert_eq!(categories, ["Genre", "Mood"]);
+    assert_eq!(ext.dangling_references().count(), 0);
+    // Every tagged track is a track of export.pdb.
+    let db = database(&export);
+    assert!(ext.tagged_tracks().all(|t| db.track(t).is_some()));
+}
+
+#[test]
+fn a_tag_given_twice_to_a_track_is_one_link() {
+    let mut builder = ExportBuilder::new(date());
+    let id = builder
+        .add_track(NewTrack {
+            my_tags: vec![my_tag("Mood", "Dark"), my_tag("Mood", "Dark")],
+            ..track("A", "B", "a.aiff")
+        })
+        .unwrap();
+    let ext = ext_database(&builder.build().unwrap());
+    let tags: Vec<&str> = ext.tags_of(id).into_iter().map(|t| t.name()).collect();
+    assert_eq!(tags, ["Dark"]);
+}
+
+/// Exports without tags have no `exportExt.pdb`, and empty tag lists change nothing.
+#[test]
+fn an_export_without_tags_has_no_export_ext_pdb() {
+    let mut builder = ExportBuilder::new(date());
+    builder
+        .add_track(NewTrack {
+            my_tags: Vec::new(),
+            ..track("A", "B", "a.aiff")
+        })
+        .unwrap();
+    let export = builder.build().unwrap();
+    assert_eq!(export.file(&export_ext_pdb_path()), None);
+}
+
+/// An empty category or tag name, or one too long for its row, is refused, and nothing
+/// changes: the builder builds what it built before.
+#[test]
+fn empty_and_too_long_tag_names_are_refused() {
+    let mut builder = ExportBuilder::new(date());
+    builder
+        .add_track(NewTrack {
+            my_tags: vec![my_tag("Mood", "Dark")],
+            ..track("A", "B", "a.aiff")
+        })
+        .unwrap();
+    let before = builder.build().unwrap();
+    let name = Err(EncodeError::ValueOutOfRange {
+        context: "pdb ext tag name",
+    });
+    let long = "x".repeat(250);
+    for (tags, expected) in [
+        (vec![my_tag("", "Dark")], name.clone()),
+        (vec![my_tag("Mood", "Warm"), my_tag("Mood", "")], name),
+        (
+            vec![my_tag("Mood", &long)],
+            Err(EncodeError::LengthOverflow {
+                context: "pdb ext tag string offset",
+            }),
+        ),
+    ] {
+        let result = builder.add_track(NewTrack {
+            my_tags: tags,
+            ..track("A", "B", "b.aiff")
+        });
+        assert_eq!(result, expected);
+    }
+    assert!(
+        builder.build().unwrap() == before,
+        "a refused track changed the export"
     );
 }
 
