@@ -51,13 +51,20 @@ for track in stick.tracks() {
     // as the pdb records them (NewTrack's names).
     let artwork = stick.artwork(track.id)?;   // Option<Artwork>: the large `_m` image first
     let analysis = stick.analysis(track.id)?; // Option<TrackAnalysis>: beat_grid, hot_cues (HotCue),
-                                              // memory_cues (MemoryCue)
+                                              // memory_cues (MemoryCue), phrases (Option<Phrases>)
 }
 let tree = stick.playlists();  // PlaylistNode { id, name, kind: Folder(children) | Playlist(tracks) },
                                // in rekordbox's order
 let problems = stick.issues(); // dangling references, unreachable playlists, bad audio paths,
                                // unreadable exportExt.pdb, ...; each one Displays
 ```
+
+The analysis reads the track's `.DAT` and the `.EXT` beside it (ADR-025). From the `.EXT`'s
+`PCO2` lists, cues gain names, colours (`CueColor` for hot cues, a colour row for memory
+cues), quantized loop sizes, and hot cues D to H; without an `.EXT` they come from the `.DAT`
+as before. `phrases` is rekordbox's phrase analysis (`PSSI`): the mood, the lighting bank, and
+each phrase's start beat, kind named for the mood (`Intro(1)`, `Up(3)`, `Verse(4)`, `Chorus(2)`,
+…) and fill-in.
 
 Audio is never read: `TrackInfo::audio.path` tells you where it is. The low-level
 `Database` and `ExtDatabase` stay reachable through `stick.database()` and
