@@ -9,6 +9,8 @@
 
 mod analysis;
 mod artwork;
+mod issues;
+mod playlists;
 mod source;
 mod track;
 
@@ -16,126 +18,19 @@ pub use analysis::{
     Bank, CueColor, HotCue, MemoryCue, Mood, Phrase, PhraseKind, Phrases, TrackAnalysis,
 };
 pub use artwork::{Artwork, ArtworkVariant, ImageFormat};
+pub use issues::{Issue, Misplacement, NodeKind, PlaylistName, TrackDetail, TrackName};
+pub use playlists::{PlaylistKind, PlaylistNode};
 pub use source::{DirectorySource, StickSource};
-pub use track::{AudioFile, ColorLabel, TrackColor, TrackInfo};
-
-use std::collections::BTreeSet;
-use std::fmt;
+pub use track::{AudioFile, ColorLabel, StickDate, TrackColor, TrackInfo};
 
 use crate::anlz::AnlzFile;
 use crate::error::{ReadError, ReadErrorKind};
 use crate::layout::{
-    AnlzPath, ArtworkPath, MAX_ANLZ_INDEX, PathError, StickPath, export_ext_pdb_path,
-    export_pdb_path,
+    AnlzPath, ArtworkPath, MAX_ANLZ_INDEX, StickPath, export_ext_pdb_path, export_pdb_path,
 };
-use crate::pdb::ext::ExtDangling;
-use crate::pdb::model::{Dangling, Playlist};
-use crate::pdb::{Database, ExtDatabase, Pdb, PlaylistId, TrackId};
+use crate::pdb::{Database, ExtDatabase, Pdb, TrackId};
 
-/// Something wrong with a stick that doesn't stop it from being read (ADR-024).
-#[derive(Debug)]
-#[non_exhaustive]
-pub enum Issue {
-    /// A reference of `export.pdb` names a record it doesn't have.
-    Dangling(Dangling),
-    /// A reference of `exportExt.pdb` names a record it doesn't have.
-    ExtDangling(ExtDangling),
-    /// A My Tag link names a track that `export.pdb` doesn't have.
-    #[non_exhaustive]
-    TaggedTrackMissing {
-        /// The track the link names.
-        track: TrackId,
-    },
-    /// A file that is there could not be read; for `exportExt.pdb`, the My Tags are then
-    /// empty.
-    Unreadable(ReadError),
-    /// A playlist or folder that [`Stick::playlists`] doesn't reach from the root, and
-    /// which no [`Dangling`] parent explains: a loop of parents, or a child of a playlist.
-    #[non_exhaustive]
-    UnreachablePlaylist {
-        /// The playlist or folder left out.
-        playlist: PlaylistId,
-    },
-    /// A track's audio file path is not a valid stick path, so
-    /// [`AudioFile::path`] is `None`.
-    #[non_exhaustive]
-    BadAudioPath {
-        /// The track.
-        track: TrackId,
-        /// Why the path is not a stick path.
-        error: PathError,
-    },
-}
-
-impl fmt::Display for Issue {
-    /// What is wrong, e.g. `playlist 4 is not reachable from the root`; a reference's or a
-    /// read error's own message.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Dangling(dangling) => dangling.fmt(f),
-            Self::ExtDangling(dangling) => dangling.fmt(f),
-            Self::TaggedTrackMissing { track } => {
-                write!(f, "a My Tag link names a missing track {}", track.get())
-            }
-            Self::Unreadable(error) => error.fmt(f),
-            Self::UnreachablePlaylist { playlist } => write!(
-                f,
-                "playlist {} is not reachable from the root",
-                playlist.get()
-            ),
-            Self::BadAudioPath { track, error } => write!(
-                f,
-                "track {}'s audio path is not a stick path: {error}",
-                track.get()
-            ),
-        }
-    }
-}
-
-/// A node of the playlist tree: a folder or a playlist (ADR-024). A folder's path, such as
-/// `Sets/2026/Warm`, is the chain of names from the root.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct PlaylistNode {
-    /// The node's id, which tells apart nodes of one name and joins them to
-    /// [`Stick::database`].
-    pub id: PlaylistId,
-    /// Its name.
-    pub name: String,
-    /// A folder and its children, or a playlist and its tracks.
-    pub kind: PlaylistKind,
-}
-
-/// What a [`PlaylistNode`] holds.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum PlaylistKind {
-    /// A folder: its playlists and folders, in rekordbox's order.
-    Folder(Vec<PlaylistNode>),
-    /// A playlist: its tracks, in entry order, as the stick lists them. An entry naming a
-    /// track the stick doesn't have is kept, and is an [`Issue`].
-    Playlist(Vec<TrackId>),
-}
-
-impl PlaylistNode {
-    /// The folder `id` named `name`, holding `children`.
-    pub fn folder(id: PlaylistId, name: impl Into<String>, children: Vec<PlaylistNode>) -> Self {
-        Self {
-            id,
-            name: name.into(),
-            kind: PlaylistKind::Folder(children),
-        }
-    }
-
-    /// The playlist `id` named `name`, of `tracks`.
-    pub fn playlist(id: PlaylistId, name: impl Into<String>, tracks: Vec<TrackId>) -> Self {
-        Self {
-            id,
-            name: name.into(),
-            kind: PlaylistKind::Playlist(tracks),
-        }
-    }
-}
+use playlists::Tree;
 
 /// A stick, read through a [`StickSource`] (ADR-024).
 #[derive(Debug)]
@@ -143,14 +38,16 @@ pub struct Stick<S> {
     source: S,
     database: Database,
     ext: ExtDatabase,
+    tree: Tree,
     issues: Vec<Issue>,
 }
 
 impl<S: StickSource> Stick<S> {
     /// Opens the stick: reads `export.pdb`, which it must have, and `exportExt.pdb`, which
-    /// older exports don't. Dangling references, playlists the tree leaves out, audio paths
-    /// that are no stick paths, tag links to missing tracks and an `exportExt.pdb` that
-    /// can't be read are [`issues`](Self::issues).
+    /// older exports don't. References to records the stick doesn't have, playlists shown
+    /// at the top level because the stick puts them where they can't be shown, audio paths
+    /// that are no stick paths, My Tags of missing tracks or categories, and an
+    /// `exportExt.pdb` that can't be read are [`issues`](Self::issues), in music terms.
     ///
     /// # Errors
     ///
@@ -165,40 +62,17 @@ impl<S: StickSource> Stick<S> {
         let database = Pdb::from_bytes(&bytes)
             .and_then(|pdb| Database::from_pdb(&pdb))
             .map_err(|e| ReadError::new(path.as_str(), ReadErrorKind::Decode(e)))?;
-        let mut issues: Vec<Issue> = database
-            .dangling_references()
-            .map(Issue::Dangling)
-            .collect();
-        issues.extend(
-            unreachable_playlists(&database)
-                .into_iter()
-                .map(|playlist| Issue::UnreachablePlaylist { playlist }),
-        );
-        issues.extend(database.tracks().filter_map(|track| {
-            let path = track.file_path();
-            let error = StickPath::parse(path).err().filter(|_| !path.is_empty())?;
-            Some(Issue::BadAudioPath {
-                track: track.id(),
-                error,
-            })
-        }));
-        let ext = match read_ext(&source) {
-            Ok(ext) => ext,
-            Err(e) => {
-                issues.push(Issue::Unreadable(e));
-                ExtDatabase::new()
-            }
+        let (ext, unreadable) = match read_ext(&source) {
+            Ok(ext) => (ext, None),
+            Err(e) => (ExtDatabase::new(), Some(e)),
         };
-        issues.extend(ext.dangling_references().map(Issue::ExtDangling));
-        issues.extend(
-            ext.tagged_tracks()
-                .filter(|&track| database.track(track).is_none())
-                .map(|track| Issue::TaggedTrackMissing { track }),
-        );
+        let tree = Tree::new(&database);
+        let issues = issues::find(&database, &ext, unreadable, &tree);
         Ok(Self {
             source,
             database,
             ext,
+            tree,
             issues,
         })
     }
@@ -216,34 +90,15 @@ impl<S: StickSource> Stick<S> {
         Some(track::track_info(&self.database, &self.ext, track))
     }
 
-    /// The playlist tree: the root's folders and playlists, each level in rekordbox's sort
-    /// order.
+    /// The playlist tree, with every playlist and folder of the stick placed exactly once.
+    ///
+    /// The top level holds the root's own folders and playlists, in rekordbox's sort order
+    /// (then by id), followed by the nodes the stick puts where they can't be shown, by id:
+    /// a node whose folder is missing, a node inside a playlist, and the node of lowest id
+    /// of a loop of folders. Each of those is an [`Issue::PlaylistMoved`]. Within a folder,
+    /// children follow rekordbox's sort order, then id.
     pub fn playlists(&self) -> Vec<PlaylistNode> {
-        self.children_of(None)
-    }
-
-    /// The children of folder `parent`, or of the root for `None`, by sort order, then id.
-    /// Only nodes whose chain of parents reaches the root are reached, so the recursion
-    /// ends: a node whose parent is missing, or a loop of parents, is never visited.
-    fn children_of(&self, parent: Option<PlaylistId>) -> Vec<PlaylistNode> {
-        let mut children: Vec<&Playlist> = self
-            .database
-            .playlists()
-            .filter(|p| p.parent_id() == parent)
-            .collect();
-        children.sort_by_key(|p| (p.sort_order(), p.id()));
-        children
-            .into_iter()
-            .map(|p| {
-                if p.is_folder() {
-                    let children = self.children_of(Some(p.id()));
-                    PlaylistNode::folder(p.id(), p.name(), children)
-                } else {
-                    let tracks = self.database.playlist_tracks(p.id()).collect();
-                    PlaylistNode::playlist(p.id(), p.name(), tracks)
-                }
-            })
-            .collect()
+        self.tree.nodes(&self.database)
     }
 
     /// The artwork of track `id`: the large `_m` image when the stick has it, else the image
@@ -385,7 +240,10 @@ impl<S: StickSource> Stick<S> {
         Ok(TrackAnalysis::from_files(dat, ext.as_ref()))
     }
 
-    /// What is wrong with the stick, found when it was opened.
+    /// What is wrong with the stick, found when it was opened, in music terms and in
+    /// [`Issue`]'s order. The raw references are
+    /// [`database().dangling_references()`](Database::dangling_references) and
+    /// [`ext_database().dangling_references()`](ExtDatabase::dangling_references).
     pub fn issues(&self) -> &[Issue] {
         &self.issues
     }
@@ -428,28 +286,6 @@ fn ext_sibling(dat: &StickPath) -> Option<StickPath> {
     let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
     let folder = path.strip_suffix(name)?;
     StickPath::parse(&format!("{folder}{stem}.EXT")).ok()
-}
-
-/// The playlists and folders, in id order, that the walk from the root through folders
-/// never reaches, leaving out those whose parent is missing (a [`Dangling`] reference).
-fn unreachable_playlists(db: &Database) -> Vec<PlaylistId> {
-    let mut reached = BTreeSet::new();
-    let mut pending = vec![None];
-    while let Some(parent) = pending.pop() {
-        for child in db.playlists().filter(|p| p.parent_id() == parent) {
-            if reached.insert(child.id()) && child.is_folder() {
-                pending.push(Some(child.id()));
-            }
-        }
-    }
-    db.playlists()
-        .filter(|p| !reached.contains(&p.id()))
-        .filter(|p| {
-            p.parent_id()
-                .is_none_or(|parent| db.playlist(parent).is_some())
-        })
-        .map(Playlist::id)
-        .collect()
 }
 
 /// The file at `path`, `None` when the stick doesn't have it.

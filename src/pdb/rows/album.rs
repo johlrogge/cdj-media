@@ -292,7 +292,7 @@ mod tests {
         assert_eq!(album.id(), album_id(9));
         assert_eq!(album.unknown2(), 0);
         assert_eq!(album.unknown3(), 3);
-        assert_eq!(album.name_gap(), []);
+        assert_eq!(album.name_gap(), [0u8; 0]);
         assert_eq!(album.name(), &DeviceSqlString::new("Arrival"));
         assert_eq!(album.encode().unwrap(), bytes[..bytes.len() - 1]);
     }
