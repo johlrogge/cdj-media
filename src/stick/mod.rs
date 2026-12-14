@@ -12,15 +12,19 @@ mod artwork;
 mod source;
 mod track;
 
-pub use analysis::TrackAnalysis;
+pub use analysis::{HotCue, MemoryCue, TrackAnalysis};
 pub use artwork::{Artwork, ArtworkVariant, ImageFormat};
 pub use source::{DirectorySource, StickSource};
 pub use track::{AudioFile, ColorLabel, TrackColor, TrackInfo};
 
+use std::collections::BTreeSet;
+use std::fmt;
+
 use crate::anlz::AnlzFile;
 use crate::error::{ReadError, ReadErrorKind};
 use crate::layout::{
-    AnlzPath, ArtworkPath, MAX_ANLZ_INDEX, StickPath, export_ext_pdb_path, export_pdb_path,
+    AnlzPath, ArtworkPath, MAX_ANLZ_INDEX, PathError, StickPath, export_ext_pdb_path,
+    export_pdb_path,
 };
 use crate::pdb::ext::ExtDangling;
 use crate::pdb::model::{Dangling, Playlist};
@@ -35,6 +39,7 @@ pub enum Issue {
     /// A reference of `exportExt.pdb` names a record it doesn't have.
     ExtDangling(ExtDangling),
     /// A My Tag link names a track that `export.pdb` doesn't have.
+    #[non_exhaustive]
     TaggedTrackMissing {
         /// The track the link names.
         track: TrackId,
@@ -42,28 +47,92 @@ pub enum Issue {
     /// A file that is there could not be read; for `exportExt.pdb`, the My Tags are then
     /// empty.
     Unreadable(ReadError),
+    /// A playlist or folder that [`Stick::playlists`] doesn't reach from the root, and
+    /// which no [`Dangling`] parent explains: a loop of parents, or a child of a playlist.
+    #[non_exhaustive]
+    UnreachablePlaylist {
+        /// The playlist or folder left out.
+        playlist: PlaylistId,
+    },
+    /// A track's audio file path is not a valid stick path, so
+    /// [`AudioFile::path`] is `None`.
+    #[non_exhaustive]
+    BadAudioPath {
+        /// The track.
+        track: TrackId,
+        /// Why the path is not a stick path.
+        error: PathError,
+    },
+}
+
+impl fmt::Display for Issue {
+    /// What is wrong, e.g. `playlist 4 is not reachable from the root`; a reference's or a
+    /// read error's own message.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Dangling(dangling) => dangling.fmt(f),
+            Self::ExtDangling(dangling) => dangling.fmt(f),
+            Self::TaggedTrackMissing { track } => {
+                write!(f, "a My Tag link names a missing track {}", track.get())
+            }
+            Self::Unreadable(error) => error.fmt(f),
+            Self::UnreachablePlaylist { playlist } => write!(
+                f,
+                "playlist {} is not reachable from the root",
+                playlist.get()
+            ),
+            Self::BadAudioPath { track, error } => write!(
+                f,
+                "track {}'s audio path is not a stick path: {error}",
+                track.get()
+            ),
+        }
+    }
 }
 
 /// A node of the playlist tree: a folder or a playlist (ADR-024). A folder's path, such as
 /// `Sets/2026/Warm`, is the chain of names from the root.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum PlaylistNode {
-    /// A folder of playlists and folders.
-    Folder {
-        /// Its name.
-        name: String,
-        /// Its playlists and folders, in rekordbox's order.
-        children: Vec<PlaylistNode>,
-    },
-    /// A playlist of tracks.
-    Playlist {
-        /// Its name.
-        name: String,
-        /// Its tracks, in entry order, as the stick lists them: an entry naming a track the
-        /// stick doesn't have is kept, and is an [`Issue`].
-        tracks: Vec<TrackId>,
-    },
+pub struct PlaylistNode {
+    /// The node's id, which tells apart nodes of one name and joins them to
+    /// [`Stick::database`].
+    pub id: PlaylistId,
+    /// Its name.
+    pub name: String,
+    /// A folder and its children, or a playlist and its tracks.
+    pub kind: PlaylistKind,
+}
+
+/// What a [`PlaylistNode`] holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PlaylistKind {
+    /// A folder: its playlists and folders, in rekordbox's order.
+    Folder(Vec<PlaylistNode>),
+    /// A playlist: its tracks, in entry order, as the stick lists them. An entry naming a
+    /// track the stick doesn't have is kept, and is an [`Issue`].
+    Playlist(Vec<TrackId>),
+}
+
+impl PlaylistNode {
+    /// The folder `id` named `name`, holding `children`.
+    pub fn folder(id: PlaylistId, name: impl Into<String>, children: Vec<PlaylistNode>) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            kind: PlaylistKind::Folder(children),
+        }
+    }
+
+    /// The playlist `id` named `name`, of `tracks`.
+    pub fn playlist(id: PlaylistId, name: impl Into<String>, tracks: Vec<TrackId>) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            kind: PlaylistKind::Playlist(tracks),
+        }
+    }
 }
 
 /// A stick, read through a [`StickSource`] (ADR-024).
@@ -77,8 +146,9 @@ pub struct Stick<S> {
 
 impl<S: StickSource> Stick<S> {
     /// Opens the stick: reads `export.pdb`, which it must have, and `exportExt.pdb`, which
-    /// older exports don't. Dangling references, tag links to missing tracks and an
-    /// `exportExt.pdb` that can't be read are [`issues`](Self::issues).
+    /// older exports don't. Dangling references, playlists the tree leaves out, audio paths
+    /// that are no stick paths, tag links to missing tracks and an `exportExt.pdb` that
+    /// can't be read are [`issues`](Self::issues).
     ///
     /// # Errors
     ///
@@ -97,6 +167,19 @@ impl<S: StickSource> Stick<S> {
             .dangling_references()
             .map(Issue::Dangling)
             .collect();
+        issues.extend(
+            unreachable_playlists(&database)
+                .into_iter()
+                .map(|playlist| Issue::UnreachablePlaylist { playlist }),
+        );
+        issues.extend(database.tracks().filter_map(|track| {
+            let path = track.file_path();
+            let error = StickPath::parse(path).err().filter(|_| !path.is_empty())?;
+            Some(Issue::BadAudioPath {
+                track: track.id(),
+                error,
+            })
+        }));
         let ext = match read_ext(&source) {
             Ok(ext) => ext,
             Err(e) => {
@@ -150,13 +233,12 @@ impl<S: StickSource> Stick<S> {
         children
             .into_iter()
             .map(|p| {
-                let name = p.name().to_owned();
                 if p.is_folder() {
                     let children = self.children_of(Some(p.id()));
-                    PlaylistNode::Folder { name, children }
+                    PlaylistNode::folder(p.id(), p.name(), children)
                 } else {
                     let tracks = self.database.playlist_tracks(p.id()).collect();
-                    PlaylistNode::Playlist { name, tracks }
+                    PlaylistNode::playlist(p.id(), p.name(), tracks)
                 }
             })
             .collect()
@@ -212,36 +294,41 @@ impl<S: StickSource> Stick<S> {
     ///
     /// # Errors
     ///
-    /// A [`ReadError`]: [`Io`](ReadErrorKind::Io) naming the file being read when the
-    /// source fails; [`Decode`](ReadErrorKind::Decode) naming the first file that didn't
-    /// decode, when no file names the track; otherwise, when the row has an analysis path
-    /// but no file names the track, [`BadPath`](ReadErrorKind::BadPath) or
-    /// [`Missing`](ReadErrorKind::Missing) naming that path.
+    /// [`Io`](ReadErrorKind::Io), naming the file being read, as soon as the source fails.
+    /// Otherwise, when no file names the track, in this order:
+    /// 1. slot 14's own error, naming slot 14's path: [`BadPath`](ReadErrorKind::BadPath)
+    ///    when it is no stick path, [`Missing`](ReadErrorKind::Missing) when the stick
+    ///    doesn't have the file, [`Decode`](ReadErrorKind::Decode) when it doesn't decode,
+    ///    [`OtherTrack`](ReadErrorKind::OtherTrack) when its `PPTH` names another audio file;
+    /// 2. when slot 14 is empty, the first numbered file that doesn't decode, as
+    ///    [`Decode`](ReadErrorKind::Decode) naming that file. Numbered files of other
+    ///    tracks are no error.
     pub fn analysis(&self, id: TrackId) -> Result<Option<TrackAnalysis>, ReadError> {
         let Some(track) = self.database.track(id) else {
             return Ok(None);
         };
         let audio = track.file_path();
         let slot_14 = track.analysis_path();
-        // Why no file was found, if one should have been: the first file that didn't
-        // decode, else the slot 14 path's problem.
-        let mut decode_error = None;
+        // Slot 14's own problem, when it names a file that isn't the track's.
         let mut slot_14_error = None;
         if !slot_14.is_empty() {
             match StickPath::parse(slot_14) {
-                Ok(path) => {
-                    if let Some(bytes) = read_file(&self.source, &path)? {
-                        if let Some(found) = matching(&path, &bytes, audio, &mut decode_error) {
-                            return Ok(Some(found));
-                        }
+                Ok(path) => match read_file(&self.source, &path)? {
+                    Some(bytes) => match analysis_in(&path, &bytes, audio) {
+                        Ok(found) => return Ok(Some(found)),
+                        Err(e) => slot_14_error = Some(e),
+                    },
+                    None => {
+                        slot_14_error = Some(ReadError::new(slot_14, ReadErrorKind::Missing));
                     }
-                    slot_14_error = Some(ReadError::new(slot_14, ReadErrorKind::Missing));
-                }
+                },
                 Err(e) => {
                     slot_14_error = Some(ReadError::new(slot_14, ReadErrorKind::BadPath(e)));
                 }
             }
         }
+        // The first numbered file that doesn't decode; others' files are no error.
+        let mut decode_error = None;
         if !audio.is_empty() {
             for index in 0..=MAX_ANLZ_INDEX {
                 let Some(path) = AnlzPath::for_audio_path(audio, index).map(|p| p.dat()) else {
@@ -250,12 +337,16 @@ impl<S: StickSource> Stick<S> {
                 let Some(bytes) = read_file(&self.source, &path)? else {
                     break;
                 };
-                if let Some(found) = matching(&path, &bytes, audio, &mut decode_error) {
-                    return Ok(Some(found));
+                match analysis_in(&path, &bytes, audio) {
+                    Ok(found) => return Ok(Some(found)),
+                    Err(e) if matches!(e.kind, ReadErrorKind::Decode(_)) => {
+                        decode_error.get_or_insert(e);
+                    }
+                    Err(_) => {}
                 }
             }
         }
-        match decode_error.or(slot_14_error) {
+        match slot_14_error.or(decode_error) {
             Some(e) => Err(e),
             None => Ok(None),
         }
@@ -282,22 +373,41 @@ impl<S: StickSource> Stick<S> {
     }
 }
 
-/// The analysis in `bytes`, the `.DAT` file at `path`, if its `PPTH` is `audio`. A file
-/// that doesn't decode is kept in `decode_error`, the first one only.
-fn matching(
-    path: &StickPath,
-    bytes: &[u8],
-    audio: &str,
-    decode_error: &mut Option<ReadError>,
-) -> Option<TrackAnalysis> {
-    match AnlzFile::from_bytes(bytes) {
-        Ok(file) => (file.path() == Some(audio)).then(|| TrackAnalysis::from_file(&file)),
-        Err(e) => {
-            decode_error
-                .get_or_insert_with(|| ReadError::new(path.as_str(), ReadErrorKind::Decode(e)));
-            None
+/// The analysis in `bytes`, the `.DAT` file at `path`, if its `PPTH` is `audio`.
+///
+/// # Errors
+///
+/// A [`ReadError`] naming `path`: [`ReadErrorKind::Decode`] when the file doesn't decode,
+/// [`ReadErrorKind::OtherTrack`] when its `PPTH` names another audio file.
+fn analysis_in(path: &StickPath, bytes: &[u8], audio: &str) -> Result<TrackAnalysis, ReadError> {
+    let file = AnlzFile::from_bytes(bytes)
+        .map_err(|e| ReadError::new(path.as_str(), ReadErrorKind::Decode(e)))?;
+    if file.path() != Some(audio) {
+        return Err(ReadError::new(path.as_str(), ReadErrorKind::OtherTrack));
+    }
+    Ok(TrackAnalysis::from_file(&file))
+}
+
+/// The playlists and folders, in id order, that the walk from the root through folders
+/// never reaches, leaving out those whose parent is missing (a [`Dangling`] reference).
+fn unreachable_playlists(db: &Database) -> Vec<PlaylistId> {
+    let mut reached = BTreeSet::new();
+    let mut pending = vec![None];
+    while let Some(parent) = pending.pop() {
+        for child in db.playlists().filter(|p| p.parent_id() == parent) {
+            if reached.insert(child.id()) && child.is_folder() {
+                pending.push(Some(child.id()));
+            }
         }
     }
+    db.playlists()
+        .filter(|p| !reached.contains(&p.id()))
+        .filter(|p| {
+            p.parent_id()
+                .is_none_or(|parent| db.playlist(parent).is_some())
+        })
+        .map(Playlist::id)
+        .collect()
 }
 
 /// The file at `path`, `None` when the stick doesn't have it.

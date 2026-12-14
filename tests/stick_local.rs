@@ -9,7 +9,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use cdj_media::ReadErrorKind;
-use cdj_media::stick::{ArtworkVariant, DirectorySource, ImageFormat, Issue, PlaylistNode, Stick};
+use cdj_media::stick::{
+    ArtworkVariant, DirectorySource, ImageFormat, Issue, PlaylistKind, PlaylistNode, Stick,
+};
 
 const FIXTURES: [&str; 3] = ["rekordbox-hw1", "rekordbox-calib16-dedup", "real-stick"];
 
@@ -27,6 +29,8 @@ fn issue_kinds(issues: &[Issue]) -> BTreeMap<&'static str, usize> {
             Issue::ExtDangling(_) => "ext dangling",
             Issue::TaggedTrackMissing { .. } => "tagged track missing",
             Issue::Unreadable(_) => "unreadable",
+            Issue::UnreachablePlaylist { .. } => "unreachable playlist",
+            Issue::BadAudioPath { .. } => "bad audio path",
             _ => "other",
         };
         *kinds.entry(kind).or_insert(0) += 1;
@@ -38,12 +42,12 @@ fn issue_kinds(issues: &[Issue]) -> BTreeMap<&'static str, usize> {
 fn shape(nodes: &[PlaylistNode], depth: usize) -> (usize, usize, usize, usize) {
     let mut out = (0, 0, 0, depth);
     for node in nodes {
-        match node {
-            PlaylistNode::Folder { children, .. } => {
+        match &node.kind {
+            PlaylistKind::Folder(children) => {
                 let (f, p, e, d) = shape(children, depth + 1);
                 out = (out.0 + 1 + f, out.1 + p, out.2 + e, out.3.max(d));
             }
-            PlaylistNode::Playlist { tracks, .. } => {
+            PlaylistKind::Playlist(tracks) => {
                 out = (out.0, out.1 + 1, out.2 + tracks.len(), out.3);
             }
             _ => {}
@@ -174,7 +178,7 @@ fn every_track_of_every_fixture_reads_as_track_info() {
             assert_eq!(stick.track(info.id).as_ref(), Some(info), "{stick_name}");
             // rekordbox records every audio file's path and size.
             assert!(info.audio.path.is_some(), "{stick_name}");
-            assert!(info.audio.size > 0, "{stick_name}");
+            assert!(info.audio.file_size > 0, "{stick_name}");
             assert!(info.date_added.is_some(), "{stick_name}");
         }
         let with_artwork = stick

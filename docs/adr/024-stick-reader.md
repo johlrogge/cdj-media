@@ -66,6 +66,7 @@ impl<S: StickSource> Stick<S> {
     pub fn issues(&self) -> &[Issue];
     pub fn database(&self) -> &Database;          // the low-level API stays reachable
     pub fn ext_database(&self) -> &ExtDatabase;
+    pub fn source(&self) -> &S;
 }
 ```
 
@@ -84,18 +85,21 @@ impl<S: StickSource> Stick<S> {
     - year (`Option`), release date (`Option<String>`, as stored);
     - date added and analysis date (`Option<ExportDate>`, through a new `ExportDate::parse`);
     - track and disc number (`Option`, 0 → `None`), play count;
-    - tempo (`Option<Bpm>`, 0 → `None`), duration (whole seconds, as stored).
+    - tempo (`Option<Bpm>`, 0 → `None`), `duration_secs` (whole seconds, as stored).
   - **Free text and ids:** comment, message and ISRC, each `Option<String>`.
-  - **The audio file:** `AudioFile { path: Option<StickPath>, format: FileType, size: u32,
-    sample_rate, bit_rate, bit_depth }`. These are the pdb's values. MDMA uses `size` as its
-    candidate check.
+  - **The audio file:** `AudioFile { path: Option<StickPath>, format: FileType, file_size: u32,
+    sample_rate, bitrate, sample_depth }`, named as in `NewTrack`. These are the pdb's values.
+    MDMA uses `file_size` as its candidate check.
   - `id: TrackId` is an opaque handle that joins playlists, and later history, to tracks.
 - **Left out of `TrackInfo`:** analysis path, artwork id and path, and the publish/autoload
   flags. They stay reachable through `database()`.
 - **The audio path is the one deliberate exception to "no paths"**, because MDMA must read
   the audio itself.
 - **Playlists** are a tree:
-  - `PlaylistNode::Folder { name, children }` or `PlaylistNode::Playlist { name, tracks }`;
+  - `PlaylistNode { id: PlaylistId, name, kind }`, where `kind` is
+    `PlaylistKind::Folder(children)` or `PlaylistKind::Playlist(tracks)`. Both types are
+    `#[non_exhaustive]` and have constructors. The id tells apart sibling playlists that share
+    a name, and joins to `database()`;
   - sibling order and entry order follow rekordbox's;
   - a folder path such as `Sets/2026/Warm` is the chain of names.
 - **Artwork** returns `Artwork { bytes, format: ImageFormat, variant }`.
@@ -105,12 +109,20 @@ impl<S: StickSource> Stick<S> {
     extension.
   - The format comes from a magic-byte sniff only (JPEG or PNG). There is no image
     decoding and no pixel dimensions: VISION excludes image processing.
-- **Analysis** returns `TrackAnalysis { beat_grid, hot_cues, memory_cues }`, built from the
-  existing `anlz` types.
+- **Analysis** returns `TrackAnalysis { beat_grid, hot_cues: Vec<HotCue>, memory_cues:
+  Vec<MemoryCue> }`.
+  - `HotCue { slot, span }` and `MemoryCue { span }` are `#[non_exhaustive]`, not `Copy`, so
+    0.5.0 can add names and colours.
   - **Finding the `.DAT`:** use the analysis path from slot 14 if its PPTH names the track's
     file. Otherwise try `ANLZ0000`, `ANLZ0001`, … in the hashed folder (ADR-019) until one
     is missing, and take the first whose PPTH matches. That covers collisions and files
     written by a player.
+  - **When no file names the track, the error is:**
+    1. slot 14's own error, naming its path: `BadPath`, `Missing`, `Decode`, or `OtherTrack`
+       (the file exists but belongs to another track);
+    2. otherwise the first numbered file that fails to decode.
+
+    An I/O error is returned immediately.
   - **Cue names and colours (`.EXT` PCO2, issue #7) and phrases (PSSI)** come in 0.5.0, as
     new optional fields.
 
@@ -124,7 +136,12 @@ impl<S: StickSource> Stick<S> {
   - tags that point at a missing category, or links that name a track missing from
     `export.pdb`;
   - an `exportExt.pdb` that doesn't decode (My Tags are then empty, and the failure is
-    reported).
+    reported);
+  - playlist-tree nodes the walk from the root never reaches (`UnreachablePlaylist`), such
+    as parent loops or children of a playlist;
+  - track file paths that aren't valid stick paths (`BadAudioPath`), whose `audio.path`
+    is then `None`.
+- `Issue` implements `Display`. Its struct variants are `#[non_exhaustive]`.
 - **A missing `exportExt.pdb` is not an issue:** older exports don't have one.
 - **Per-track reads return `Result<Option<T>, ReadError>`:**
   - `Ok(None)`: the track has none;
@@ -133,8 +150,9 @@ impl<S: StickSource> Stick<S> {
 
 ### Module placement
 
-- **`stick`** is a new top-level module. It depends on `pdb`, `pdb::ext`, `anlz`, `layout`, and
-  on `export` only for `impl StickSource for Export`.
+- **`stick`** is a new top-level module. It depends on `pdb`, `pdb::ext`, `anlz` and `layout`.
+  It also depends on `export`, for `impl StickSource for Export` and the shared value types
+  `ExportDate` and `MyTagName`.
 - `Database` is not extended with music-level views: it stays the per-file model.
 
 ## Why

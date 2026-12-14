@@ -7,8 +7,8 @@ use crate::export::{AudioFormat, Export, ExportBuilder, ExportDate, MyTagName, N
 use crate::layout::ArtworkPath;
 use crate::pdb::ext::{TagRow, TrackTagRow};
 use crate::pdb::{
-    ArtistId, ColorId, ExportRow, ExtRow, ExtSchema, FileType, TagId, Track as TrackRow,
-    TrackFields, write_file, write_pdb,
+    ArtistId, ColorId, ExportRow, ExtRow, ExtSchema, FileType, PlaylistId, TagId,
+    Track as TrackRow, TrackFields, write_file, write_pdb,
 };
 
 fn date() -> ExportDate {
@@ -68,6 +68,18 @@ impl StickSource for Failing {
     fn read(&self, _path: &StickPath) -> io::Result<Option<Vec<u8>>> {
         Err(io::Error::other("disk on fire"))
     }
+}
+
+/// Compiles only if the reader's public types can cross threads.
+#[test]
+fn the_readers_types_are_send_and_sync() {
+    fn send_sync<T: Send + Sync>() {}
+    send_sync::<Stick<DirectorySource>>();
+    send_sync::<TrackInfo>();
+    send_sync::<Issue>();
+    send_sync::<ReadError>();
+    send_sync::<TrackAnalysis>();
+    send_sync::<Artwork>();
 }
 
 // --- Stage 2: open, issues -------------------------------------------------------------
@@ -219,6 +231,107 @@ fn dangling_references_and_tags_of_missing_tracks_are_issues() {
     ));
 }
 
+#[test]
+fn issues_display_what_is_wrong() {
+    use crate::pdb::model::{RecordId, Reference};
+    let dangling = Dangling {
+        from: RecordId::Track(id(3)),
+        field: Reference::TrackArtist,
+        id: Some(RecordId::Artist(ArtistId::new(9).unwrap())),
+    };
+    let ext = ExtDangling::LinkTag {
+        track: id(3),
+        tag: TagId::new(7).unwrap(),
+    };
+    let unreadable = ReadError::new("/PIONEER/rekordbox/exportExt.pdb", ReadErrorKind::Missing);
+    let cases = [
+        (Issue::Dangling(dangling), dangling.to_string()),
+        (Issue::ExtDangling(ext), ext.to_string()),
+        (
+            Issue::TaggedTrackMissing { track: id(5) },
+            "a My Tag link names a missing track 5".to_owned(),
+        ),
+        (
+            Issue::Unreadable(unreadable),
+            "/PIONEER/rekordbox/exportExt.pdb: missing".to_owned(),
+        ),
+        (
+            Issue::UnreachablePlaylist { playlist: list(4) },
+            "playlist 4 is not reachable from the root".to_owned(),
+        ),
+        (
+            Issue::BadAudioPath {
+                track: id(1),
+                error: crate::layout::PathError::NotAbsolute,
+            },
+            "track 1's audio path is not a stick path: path is not absolute".to_owned(),
+        ),
+    ];
+    for (issue, expected) in cases {
+        assert_eq!(issue.to_string(), expected);
+    }
+}
+
+/// Playlists the tree walk can't reach are issues, unless a dangling parent explains them.
+#[test]
+fn unreachable_playlists_are_issues() {
+    use crate::pdb::PlaylistNode as NodeRow;
+    use crate::pdb::model::Reference;
+    let node = |id, parent, folder| {
+        let parent = PlaylistId::new(parent);
+        ExportRow::PlaylistNode(NodeRow::new(list(id), parent, 0, folder, "Name"))
+    };
+    let rows = vec![
+        // Folders 1 and 2 are each other's parent.
+        node(1, 2, true),
+        node(2, 1, true),
+        // Playlist 4 is in playlist 3, at the root.
+        node(3, 0, false),
+        node(4, 3, false),
+        // Playlist 5's parent is missing: a dangling reference; folder 6 is in 5.
+        node(5, 99, false),
+        node(6, 5, true),
+        // Reachable: folder 7 at the root, playlist 8 in it.
+        node(7, 0, true),
+        node(8, 7, false),
+    ];
+    let stick = Stick::open(BTreeMap::from([(export_pdb_path(), pdb_bytes(rows))])).unwrap();
+    let issues = stick.issues();
+    assert!(
+        matches!(&issues[0], Issue::Dangling(d) if d.field == Reference::PlaylistParent),
+        "{issues:?}"
+    );
+    let unreachable: Vec<u32> = issues[1..]
+        .iter()
+        .map(|issue| match issue {
+            Issue::UnreachablePlaylist { playlist } => playlist.get(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(unreachable, [1, 2, 4, 6]);
+}
+
+#[test]
+fn audio_paths_that_are_no_stick_paths_are_issues() {
+    let path = |file_path: &str| TrackFields {
+        file_path: file_path.into(),
+        ..TrackFields::default()
+    };
+    let rows = vec![
+        track_row(1, path("Contents/relative.aiff")),
+        track_row(2, path("")),
+        track_row(3, path("/Contents/a/b/c.aiff")),
+    ];
+    let stick = Stick::open(BTreeMap::from([(export_pdb_path(), pdb_bytes(rows))])).unwrap();
+    let [Issue::BadAudioPath { track, error }] = stick.issues() else {
+        panic!("one bad audio path: {:?}", stick.issues());
+    };
+    assert_eq!(
+        (*track, error),
+        (id(1), &crate::layout::PathError::NotAbsolute)
+    );
+}
+
 // --- Stage 3: TrackInfo ----------------------------------------------------------------
 
 /// `new` built into a one-track export and read back.
@@ -351,6 +464,15 @@ fn colour_labels_are_rekordboxs_eight_by_id() {
 }
 
 #[test]
+fn a_colour_labels_id_inverts_from_id() {
+    for raw in [1, 2, 3, 4, 5, 6, 7, 8, 9, 42, u16::MAX] {
+        let label = ColorLabel::from_id(ColorId::new(raw).unwrap());
+        assert_eq!(label.id(), raw, "{label:?}");
+    }
+    assert_eq!(ColorLabel::Purple.id(), 8);
+}
+
+#[test]
 fn dates_and_numbers_read_back() {
     let added = ExportDate::new(2020, 2, 29).unwrap();
     let analysed = ExportDate::new(2021, 3, 1).unwrap();
@@ -375,7 +497,7 @@ fn dates_and_numbers_read_back() {
     assert_eq!(info.play_count, 12);
     assert_eq!(info.tempo, Some(Bpm::from_centi(12_850)));
     // 8,908,156 frames at 44.1 kHz: 201.999 s.
-    assert_eq!(info.duration, 201);
+    assert_eq!(info.duration_secs, 201);
 }
 
 #[test]
@@ -428,9 +550,9 @@ fn the_audio_file_reads_back_with_its_path_and_size() {
     let audio = stick.track(id).unwrap().audio;
     assert_eq!(audio.path, Some(destination));
     assert_eq!(audio.format, FileType::Wav);
-    assert_eq!(audio.size, 98_765_432);
+    assert_eq!(audio.file_size, 98_765_432);
     assert_eq!(
-        (audio.sample_rate, audio.bit_rate, audio.bit_depth),
+        (audio.sample_rate, audio.bitrate, audio.sample_depth),
         (48_000, 2_304, 24)
     );
     let aiff = read_back(track("A", "B", "1.aiff")).audio;
@@ -455,18 +577,16 @@ fn tracks_lists_every_track_in_id_order() {
 
 // --- Stage 4: playlists ----------------------------------------------------------------
 
-fn folder(name: &str, children: Vec<PlaylistNode>) -> PlaylistNode {
-    PlaylistNode::Folder {
-        name: name.into(),
-        children,
-    }
+fn folder(id: PlaylistId, name: &str, children: Vec<PlaylistNode>) -> PlaylistNode {
+    PlaylistNode::folder(id, name, children)
 }
 
-fn playlist(name: &str, tracks: &[TrackId]) -> PlaylistNode {
-    PlaylistNode::Playlist {
-        name: name.into(),
-        tracks: tracks.to_vec(),
-    }
+fn playlist(id: PlaylistId, name: &str, tracks: &[TrackId]) -> PlaylistNode {
+    PlaylistNode::playlist(id, name, tracks.to_vec())
+}
+
+fn list(raw: u32) -> PlaylistId {
+    PlaylistId::new(raw).unwrap()
 }
 
 #[test]
@@ -477,32 +597,48 @@ fn playlists_are_a_tree_of_folders_and_playlists() {
     let sets = b.add_folder("Sets", None).unwrap();
     let friday = b.add_playlist("Friday", None).unwrap();
     let year = b.add_folder("2026", Some(sets)).unwrap();
-    b.add_playlist("Warm", Some(sets)).unwrap();
+    let warm = b.add_playlist("Warm", Some(sets)).unwrap();
     let peak = b.add_playlist("Peak", Some(year)).unwrap();
     for (list, track) in [(friday, t2), (friday, t1), (peak, t1)] {
         b.add_to_playlist(list, track).unwrap();
     }
     let stick = Stick::open(b.build().unwrap()).unwrap();
+    let tree = stick.playlists();
     assert_eq!(
-        stick.playlists(),
+        tree,
         [
             folder(
+                sets,
                 "Sets",
                 vec![
-                    folder("2026", vec![playlist("Peak", &[t1])]),
-                    playlist("Warm", &[])
+                    folder(year, "2026", vec![playlist(peak, "Peak", &[t1])]),
+                    playlist(warm, "Warm", &[])
                 ]
             ),
-            playlist("Friday", &[t2, t1]),
+            playlist(friday, "Friday", &[t2, t1]),
         ]
     );
+    let PlaylistKind::Folder(children) = &tree[0].kind else {
+        panic!("a folder");
+    };
+    assert_eq!((children[1].id, children[1].name.as_str()), (warm, "Warm"));
+}
+
+/// Playlists of one name are told apart by id.
+#[test]
+fn playlists_of_one_name_have_their_own_ids() {
+    let mut b = ExportBuilder::new(date());
+    let first = b.add_playlist("Same", None).unwrap();
+    let second = b.add_playlist("Same", None).unwrap();
+    let stick = Stick::open(b.build().unwrap()).unwrap();
+    let ids: Vec<PlaylistId> = stick.playlists().iter().map(|p| p.id).collect();
+    assert_eq!(ids, [first, second]);
 }
 
 /// The sort order, not the id, orders siblings, and the entry index orders entries.
 #[test]
 fn siblings_follow_the_sort_order_and_tracks_the_entry_order() {
-    use crate::pdb::{PlaylistEntry, PlaylistId, PlaylistNode as NodeRow};
-    let list = |raw| PlaylistId::new(raw).unwrap();
+    use crate::pdb::{PlaylistEntry, PlaylistNode as NodeRow};
     let rows = vec![
         track_row(1, TrackFields::default()),
         track_row(2, TrackFields::default()),
@@ -517,9 +653,9 @@ fn siblings_follow_the_sort_order_and_tracks_the_entry_order() {
     assert_eq!(
         stick.playlists(),
         [
-            playlist("First", &[id(2), id(1)]),
-            folder("Middle", vec![]),
-            playlist("Last", &[]),
+            playlist(list(2), "First", &[id(2), id(1)]),
+            folder(list(3), "Middle", vec![]),
+            playlist(list(1), "Last", &[]),
         ]
     );
 }
@@ -690,8 +826,13 @@ fn analysis_reads_back_the_grid_and_cues_as_given() {
     let stick = Stick::open(builder.build().unwrap()).unwrap();
     let analysis = stick.analysis(id).unwrap().expect("an analysis");
     assert_eq!(analysis.beat_grid, beats);
-    assert_eq!(analysis.hot_cues, hot_cues);
-    assert_eq!(analysis.memory_cues, memory_cues);
+    let expected_hot: Vec<HotCue> = hot_cues
+        .iter()
+        .map(|&(slot, span)| HotCue::new(slot, span))
+        .collect();
+    assert_eq!(analysis.hot_cues, expected_hot);
+    let expected_memory: Vec<MemoryCue> = memory_cues.iter().map(|&s| MemoryCue::new(s)).collect();
+    assert_eq!(analysis.memory_cues, expected_memory);
     // A track without grid and cues has an empty analysis.
     let mut builder = ExportBuilder::new(date());
     let plain = builder.add_track(track("A", "B", "1.aiff")).unwrap();
@@ -750,7 +891,13 @@ fn analysis_stick(
 /// The hot cue A of the analysis that was found: which file it came from.
 fn found(stick: &Stick<BTreeMap<StickPath, Vec<u8>>>) -> u32 {
     let analysis = stick.analysis(id(1)).unwrap().expect("an analysis");
-    let [(HotCueSlot::A, CueSpan::Point(ms))] = analysis.hot_cues[..] else {
+    let [
+        HotCue {
+            slot: HotCueSlot::A,
+            span: CueSpan::Point(ms),
+        },
+    ] = analysis.hot_cues[..]
+    else {
         panic!("one hot cue: {:?}", analysis.hot_cues);
     };
     ms.get()
@@ -813,6 +960,60 @@ fn a_missing_or_broken_analysis_file_is_an_error_naming_slot_14() {
         .unwrap_err();
     assert!(matches!(err.kind, ReadErrorKind::BadPath(_)), "{err:?}");
     assert_eq!(err.path, "relative/ANLZ0000.DAT");
+}
+
+/// `(kind, path)` of track 1's analysis error.
+fn analysis_error(analysis_path: &str, files: Vec<(StickPath, Vec<u8>)>) -> (&'static str, String) {
+    let err = analysis_stick(analysis_path, files)
+        .analysis(id(1))
+        .unwrap_err();
+    let kind = match err.kind {
+        ReadErrorKind::Missing => "missing",
+        ReadErrorKind::Decode(_) => "decode",
+        ReadErrorKind::BadPath(_) => "bad path",
+        ReadErrorKind::OtherTrack => "other track",
+        _ => "other",
+    };
+    (kind, err.path)
+}
+
+/// When no file names the track: slot 14's own error first, else the scan's first decode
+/// error.
+#[test]
+fn analysis_errors_put_slot_14_first_then_the_scans_decode_error() {
+    let elsewhere = || StickPath::parse(ELSEWHERE).unwrap();
+    let broken_0 = || (numbered(0), vec![1, 2, 3]);
+    let other = |ms| dat("/Contents/Other/x.aiff", ms);
+    let slot = ELSEWHERE.to_owned();
+    // Slot 14 is another track's file: OtherTrack, also over a broken numbered file.
+    assert_eq!(
+        analysis_error(ELSEWHERE, vec![(elsewhere(), other(14))]),
+        ("other track", slot.clone())
+    );
+    assert_eq!(
+        analysis_error(ELSEWHERE, vec![(elsewhere(), other(14)), broken_0()]),
+        ("other track", slot.clone())
+    );
+    // Slot 14 is missing: Missing, also over a broken numbered file.
+    assert_eq!(
+        analysis_error(ELSEWHERE, vec![broken_0()]),
+        ("missing", slot.clone())
+    );
+    // Slot 14 doesn't decode: its Decode, not the numbered file's.
+    assert_eq!(
+        analysis_error(ELSEWHERE, vec![(elsewhere(), vec![9]), broken_0()]),
+        ("decode", slot.clone())
+    );
+    // Slot 14 is no stick path: BadPath, also over a broken numbered file.
+    assert_eq!(
+        analysis_error("relative.DAT", vec![broken_0()]),
+        ("bad path", "relative.DAT".to_owned())
+    );
+    // No slot 14: the scan's first decode error.
+    assert_eq!(
+        analysis_error("", vec![(numbered(0), other(0)), (numbered(1), vec![1])]),
+        ("decode", numbered(1).to_string())
+    );
 }
 
 #[test]

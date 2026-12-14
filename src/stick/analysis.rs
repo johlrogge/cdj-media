@@ -11,10 +11,42 @@ use crate::anlz::{AnlzFile, Beat, CueSpan, HotCueSlot};
 pub struct TrackAnalysis {
     /// The beats, in file order; empty when the track has no grid.
     pub beat_grid: Vec<Beat>,
-    /// The hot cues and their slots, in file order.
-    pub hot_cues: Vec<(HotCueSlot, CueSpan)>,
+    /// The hot cues, in file order.
+    pub hot_cues: Vec<HotCue>,
     /// The memory points and loops, in file order.
-    pub memory_cues: Vec<CueSpan>,
+    pub memory_cues: Vec<MemoryCue>,
+}
+
+/// A hot cue: its slot and where it is. Names and colours may come.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HotCue {
+    /// The slot, A to C on the CDJ-2000.
+    pub slot: HotCueSlot,
+    /// A point or a loop.
+    pub span: CueSpan,
+}
+
+impl HotCue {
+    /// The hot cue in `slot` at `span`.
+    pub fn new(slot: HotCueSlot, span: CueSpan) -> Self {
+        Self { slot, span }
+    }
+}
+
+/// A memory point or loop. Names and colours may come.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MemoryCue {
+    /// A point or a loop.
+    pub span: CueSpan,
+}
+
+impl MemoryCue {
+    /// The memory cue at `span`.
+    pub fn new(span: CueSpan) -> Self {
+        Self { span }
+    }
 }
 
 impl TrackAnalysis {
@@ -28,13 +60,17 @@ impl TrackAnalysis {
             hot_cues: file
                 .hot_cues()
                 .map(|list| {
-                    let slotted = |cue: &crate::anlz::Cue| Some((cue.hot_cue()?, cue.span()));
+                    let slotted =
+                        |cue: &crate::anlz::Cue| Some(HotCue::new(cue.hot_cue()?, cue.span()));
                     list.cues().iter().filter_map(slotted).collect()
                 })
                 .unwrap_or_default(),
             memory_cues: file
                 .memory_cues()
-                .map(|list| list.cues().iter().map(crate::anlz::Cue::span).collect())
+                .map(|list| {
+                    let cues = list.cues().iter();
+                    cues.map(|cue| MemoryCue::new(cue.span())).collect()
+                })
                 .unwrap_or_default(),
         }
     }

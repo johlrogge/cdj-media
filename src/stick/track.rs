@@ -66,7 +66,7 @@ pub struct TrackInfo {
     /// Tempo; `None` for 0.
     pub tempo: Option<Bpm>,
     /// Duration in whole seconds, as stored.
-    pub duration: u16,
+    pub duration_secs: u16,
     /// Comment.
     pub comment: Option<String>,
     /// Message.
@@ -87,13 +87,13 @@ pub struct AudioFile {
     /// The file's format.
     pub format: FileType,
     /// The file's size in bytes.
-    pub size: u32,
+    pub file_size: u32,
     /// Sample rate in Hz.
     pub sample_rate: u32,
-    /// Bit rate in kbit/s.
-    pub bit_rate: u32,
-    /// Bit depth.
-    pub bit_depth: u16,
+    /// Bitrate in kbit/s.
+    pub bitrate: u32,
+    /// Sample depth in bits.
+    pub sample_depth: u16,
 }
 
 /// A track's colour label.
@@ -143,6 +143,21 @@ impl ColorLabel {
             7 => Self::Blue,
             8 => Self::Purple,
             other => Self::Other(other),
+        }
+    }
+
+    /// The colour's id: the inverse of [`from_id`](Self::from_id).
+    pub const fn id(self) -> u16 {
+        match self {
+            Self::Pink => 1,
+            Self::Red => 2,
+            Self::Orange => 3,
+            Self::Yellow => 4,
+            Self::Green => 5,
+            Self::Aqua => 6,
+            Self::Blue => 7,
+            Self::Purple => 8,
+            Self::Other(other) => other,
         }
     }
 }
@@ -200,17 +215,17 @@ pub(super) fn track_info(db: &Database, ext: &ExtDatabase, track: &Track) -> Tra
         disc_number: non_zero(track.disc_number()),
         play_count: track.play_count(),
         tempo: (track.tempo().centi() != 0).then_some(track.tempo()),
-        duration: track.duration(),
+        duration_secs: track.duration(),
         comment: non_empty(track.comment()),
         message: non_empty(track.message()),
         isrc: track.isrc().and_then(non_empty),
         audio: AudioFile {
             path: StickPath::parse(track.file_path()).ok(),
             format: track.file_type(),
-            size: track.file_size(),
+            file_size: track.file_size(),
             sample_rate: track.sample_rate(),
-            bit_rate: track.bitrate(),
-            bit_depth: track.sample_depth(),
+            bitrate: track.bitrate(),
+            sample_depth: track.sample_depth(),
         },
     }
 }

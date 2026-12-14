@@ -78,6 +78,10 @@ pub enum ReadErrorKind {
     /// The path the stick names is not a valid stick path.
     #[error("not a valid stick path")]
     BadPath(#[source] crate::layout::PathError),
+    /// The file is there and decodes, but belongs to another track: an analysis file whose
+    /// `PPTH` names another audio file.
+    #[error("belongs to another track")]
+    OtherTrack,
 }
 
 /// Failure to decode bytes, located at an absolute byte offset in the input.

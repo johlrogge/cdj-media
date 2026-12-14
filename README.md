@@ -46,13 +46,17 @@ your own transport.
 ```rust
 let stick = Stick::open(DirectorySource::new(stick_root))?; // fails only without a usable export.pdb
 for track in stick.tracks() {
-    // TrackInfo: names as Option<String>, key, colour, My Tags, dates, tempo, and the audio
-    // file's stick path, format and size in bytes as the pdb records them.
+    // TrackInfo: names as Option<String>, key, colour, My Tags, dates, tempo, duration_secs,
+    // and track.audio: path, format, file_size (bytes), sample_rate, bitrate, sample_depth,
+    // as the pdb records them (NewTrack's names).
     let artwork = stick.artwork(track.id)?;   // Option<Artwork>: the large `_m` image first
-    let analysis = stick.analysis(track.id)?; // Option<TrackAnalysis>: beat grid, hot and memory cues
+    let analysis = stick.analysis(track.id)?; // Option<TrackAnalysis>: beat_grid, hot_cues (HotCue),
+                                              // memory_cues (MemoryCue)
 }
-let tree = stick.playlists();  // PlaylistNode::Folder / Playlist, in rekordbox's order
-let problems = stick.issues(); // dangling references, unreadable exportExt.pdb, ...
+let tree = stick.playlists();  // PlaylistNode { id, name, kind: Folder(children) | Playlist(tracks) },
+                               // in rekordbox's order
+let problems = stick.issues(); // dangling references, unreachable playlists, bad audio paths,
+                               // unreadable exportExt.pdb, ...; each one Displays
 ```
 
 Audio is never read: `TrackInfo::audio.path` tells you where it is. The low-level
