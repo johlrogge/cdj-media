@@ -39,6 +39,37 @@ fn an_export_date_is_a_calendar_date_written_yyyy_mm_dd() {
 }
 
 #[test]
+fn an_export_date_parses_from_yyyy_mm_dd_only() {
+    let parsed = |text: &str| ExportDate::parse(text);
+    assert_eq!(parsed("2026-01-05"), ExportDate::new(2026, 1, 5));
+    assert_eq!(parsed("0000-12-31"), ExportDate::new(0, 12, 31));
+    assert_eq!(parsed("2024-02-29"), ExportDate::new(2024, 2, 29));
+    for text in [
+        "",
+        "2026-1-05",
+        "2026-01-5",
+        "26-01-05",
+        "20260105",
+        "2026/01/05",
+        "2026-01-05 ",
+        " 2026-01-05",
+        "+026-01-05",
+        "2026-+1-05",
+        "2026-01-0a",
+        "2026-02-30",
+        "2026-13-01",
+        "2026-00-10",
+        "2026-01-05T00:00",
+        "２０２６-01-05",
+    ] {
+        assert_eq!(parsed(text), None, "{text:?}");
+    }
+    for date in [date(), ExportDate::new(9999, 12, 31).unwrap()] {
+        assert_eq!(parsed(&date.to_string()), Some(date));
+    }
+}
+
+#[test]
 fn an_empty_builder_gives_an_export_pdb_of_an_empty_database() {
     let export = ExportBuilder::new(date()).build().unwrap();
     let paths: Vec<&str> = export.files().map(|(p, _)| p.as_str()).collect();

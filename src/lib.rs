@@ -25,5 +25,6 @@ mod error;
 pub mod export;
 pub mod layout;
 pub mod pdb;
+pub mod stick;
 
-pub use error::{DecodeError, DecodeErrorKind, EncodeError, Error};
+pub use error::{DecodeError, DecodeErrorKind, EncodeError, Error, ReadError, ReadErrorKind};

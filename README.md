@@ -37,6 +37,28 @@ for (track, path) in export.audio_destinations() { /* copy the audio to path.as_
 `examples/mdma_export.rs` builds a complete stick from an MDMA export, and is the working
 reference.
 
+### Reading a stick
+
+`Stick` reads a stick in music terms (ADR-024). Files come through a `StickSource`: a mounted
+stick (`DirectorySource`), an `Export` built in memory, a `BTreeMap<StickPath, Vec<u8>>`, or
+your own transport.
+
+```rust
+let stick = Stick::open(DirectorySource::new(stick_root))?; // fails only without a usable export.pdb
+for track in stick.tracks() {
+    // TrackInfo: names as Option<String>, key, colour, My Tags, dates, tempo, and the audio
+    // file's stick path, format and size in bytes as the pdb records them.
+    let artwork = stick.artwork(track.id)?;   // Option<Artwork>: the large `_m` image first
+    let analysis = stick.analysis(track.id)?; // Option<TrackAnalysis>: beat grid, hot and memory cues
+}
+let tree = stick.playlists();  // PlaylistNode::Folder / Playlist, in rekordbox's order
+let problems = stick.issues(); // dangling references, unreadable exportExt.pdb, ...
+```
+
+Audio is never read: `TrackInfo::audio.path` tells you where it is. The low-level
+`Database` and `ExtDatabase` stay reachable through `stick.database()` and
+`stick.ext_database()`.
+
 ## Reverse-engineering findings
 
 What we learned beyond the published format references, from rekordbox exports and from

@@ -22,6 +22,62 @@ pub enum Error {
     /// [`source`](std::error::Error::source), so it is not repeated in the message.
     #[error("I/O error")]
     Io(#[from] std::io::Error),
+    /// A file of a stick could not be read (ADR-024).
+    #[error(transparent)]
+    Read(#[from] ReadError),
+}
+
+/// Failure to read a file of a stick through a [`StickSource`](crate::stick::StickSource)
+/// (ADR-024): it names the stick path it concerns.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct ReadError {
+    /// The stick path of the file, as the stick names it.
+    pub path: String,
+    /// What went wrong.
+    pub kind: ReadErrorKind,
+}
+
+impl ReadError {
+    /// A read error of `kind` at `path`.
+    pub(crate) fn new(path: impl Into<String>, kind: ReadErrorKind) -> Self {
+        Self {
+            path: path.into(),
+            kind,
+        }
+    }
+}
+
+impl std::fmt::Display for ReadError {
+    /// `{path}: {kind}`; the kind's underlying error is the
+    /// [`source`](std::error::Error::source), so it is not repeated.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.path, self.kind)
+    }
+}
+
+impl std::error::Error for ReadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        std::error::Error::source(&self.kind)
+    }
+}
+
+/// The kind of a [`ReadError`].
+#[derive(Debug, ThisError)]
+#[non_exhaustive]
+pub enum ReadErrorKind {
+    /// The file is referenced but the stick doesn't have it.
+    #[error("missing")]
+    Missing,
+    /// The source failed to read the file.
+    #[error("I/O error")]
+    Io(#[source] std::io::Error),
+    /// The file's bytes don't decode.
+    #[error("does not decode")]
+    Decode(#[source] DecodeError),
+    /// The path the stick names is not a valid stick path.
+    #[error("not a valid stick path")]
+    BadPath(#[source] crate::layout::PathError),
 }
 
 /// Failure to decode bytes, located at an absolute byte offset in the input.
@@ -228,6 +284,34 @@ mod tests {
             err.to_string(),
             "pdb track id at offset 0x1048: duplicate id 8"
         );
+    }
+
+    #[test]
+    fn read_error_message_names_the_path_and_the_source_is_not_repeated() {
+        use std::error::Error as _;
+
+        let missing = ReadError::new("/PIONEER/rekordbox/export.pdb", ReadErrorKind::Missing);
+        assert_eq!(
+            missing.to_string(),
+            "/PIONEER/rekordbox/export.pdb: missing"
+        );
+        assert!(missing.source().is_none());
+        let io = ReadError::new(
+            "/PIONEER/x",
+            ReadErrorKind::Io(std::io::Error::other("disk on fire")),
+        );
+        assert_eq!(io.to_string(), "/PIONEER/x: I/O error");
+        assert_eq!(io.source().unwrap().to_string(), "disk on fire");
+        let decode = DecodeError::new(0x10, "x", DecodeErrorKind::InvalidValue);
+        let err = ReadError::new("/a", ReadErrorKind::Decode(decode.clone()));
+        assert_eq!(err.to_string(), "/a: does not decode");
+        assert_eq!(err.source().unwrap().to_string(), decode.to_string());
+        let bad = ReadError::new(
+            "a",
+            ReadErrorKind::BadPath(crate::layout::PathError::NotAbsolute),
+        );
+        assert_eq!(bad.to_string(), "a: not a valid stick path");
+        assert_eq!(Error::from(bad).to_string(), "a: not a valid stick path");
     }
 
     #[test]
