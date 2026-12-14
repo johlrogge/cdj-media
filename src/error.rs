@@ -5,6 +5,7 @@
 
 use thiserror::Error as ThisError;
 
+use crate::pdb::ext::ExtDangling;
 use crate::pdb::model::Dangling;
 
 /// Any error produced by this crate.
@@ -137,6 +138,10 @@ pub enum EncodeError {
     /// written file must not (ADR-009).
     #[error("dangling reference: {0}")]
     DanglingReference(Dangling),
+    /// A record of the `exportExt.pdb` being written names a record it doesn't have, which
+    /// a written file must not (ADR-023).
+    #[error("dangling reference: {0}")]
+    ExtDanglingReference(ExtDangling),
 }
 
 #[cfg(test)]

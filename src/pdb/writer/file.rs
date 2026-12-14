@@ -1,10 +1,15 @@
 //! The whole `export.pdb` (slice 7d): page layout, chains, sequence numbers and the file
 //! header.
 
-use super::super::{ExportRow, ExportTable, Page, Pdb, TablePointer};
-use super::fixed::{column_rows, default_colors, table_17_rows, table_18_rows};
+use std::collections::BTreeMap;
+
+use super::super::{ExportRow, Page, Pdb, TablePointer};
 use super::index::build_index_page;
-use super::{HeapRow, PageLinks, Transaction, build_data_page, build_page, pack, pack_footprints};
+use super::schema::ExportSchema;
+use super::{
+    HeapRow, PageLinks, PageRow, Schema, Transaction, build_page, build_typed_page,
+    pack_footprints, pack_rows,
+};
 use crate::error::EncodeError;
 
 /// The header's `sequence` for a file whose pages are `pages`: one more than the highest
@@ -26,9 +31,11 @@ pub(crate) fn next_unused_page(page_count: u32, tables: &[TablePointer]) -> u32 
 
 /// Writes a whole `export.pdb` with pages `len_page` bytes long from typed rows of any
 /// table, each table's rows in the order given. Colours are rekordbox's defaults
-/// ([`default_colors`]) unless `rows` holds colour rows; the browse columns and tables 17
-/// and 18 always hold rekordbox's rows ([`column_rows`], [`table_17_rows`],
-/// [`table_18_rows`]); table 19 holds the database info rows given, if any (ADR-022), and
+/// ([`default_colors`](super::fixed::default_colors)) unless `rows` holds colour rows; the
+/// browse columns and tables 17 and 18 always hold rekordbox's rows
+/// ([`column_rows`](super::fixed::column_rows),
+/// [`table_17_rows`](super::fixed::table_17_rows),
+/// [`table_18_rows`](super::fixed::table_18_rows)); table 19 holds the database info rows given, if any (ADR-022), and
 /// the history playlist tables and other unnamed tables are empty.
 ///
 /// The layout follows the real stick where it shows a rule:
@@ -42,7 +49,10 @@ pub(crate) fn next_unused_page(page_count: u32, tables: &[TablePointer]) -> u32 
 ///   pages lie past the end of the file, which ends with its last table page;
 /// - each table's last page has its `empty_candidate` as `next_page`;
 /// - index pages are empty ([`build_index_page`]) with `sequence` 1; data pages are packed
-///   full ([`pack`]), written in one transaction, and numbered 2, 3, … in page order;
+///   full ([`pack_rows`]), written in one transaction, and numbered 2, 3, … in page order
+///   (a schema with a [`Schema::WRITE_ORDER`] numbers them from its
+///   [`Schema::FIRST_DATA_SEQUENCE`] in that order, and hands out the `empty_candidate`s
+///   in that order too);
 /// - the header's `sequence` and `next_unused_page` follow [`file_sequence`] and
 ///   [`next_unused_page`].
 ///
@@ -51,13 +61,29 @@ pub(crate) fn next_unused_page(page_count: u32, tables: &[TablePointer]) -> u32 
 /// The errors of the page builders, and [`EncodeError::LengthOverflow`] when a page index
 /// or `sequence` does not fit a `u32`, or `len_page` does not fit the header.
 pub(crate) fn write_pdb(len_page: usize, rows: Vec<ExportRow>) -> Result<Pdb, EncodeError> {
+    write_file::<ExportSchema>(len_page, rows)
+}
+
+/// Writes a whole file of schema `S` with pages `len_page` bytes long from typed rows of
+/// any table, each table's rows in the order given, by the rules of [`write_pdb`]: with
+/// `S::TABLE_COUNT` tables of types 0 to N − 1, further data pages from page 2N + 1, and
+/// each table's rows replaced by its [`Schema::fixed_rows`], or its
+/// [`Schema::default_rows`] when it has none.
+///
+/// # Errors
+///
+/// As for [`write_pdb`].
+pub(crate) fn write_file<S: Schema>(
+    len_page: usize,
+    rows: Vec<S::Row>,
+) -> Result<Pdb, EncodeError> {
     let len = u32::try_from(len_page).map_err(|_| EncodeError::LengthOverflow {
         context: "pdb len_page",
     })?;
-    let plans = plan_pages(len_page, rows)?;
+    let plans = plan_pages::<S>(len_page, rows)?;
 
-    // Page numbers: each table's first data page at 2t + 2, the rest from page 41.
-    let mut next = 2 * TABLE_COUNT + 1;
+    // Page numbers: each table's first data page at 2t + 2, the rest from page 2N + 1.
+    let mut next = 2 * S::TABLE_COUNT + 1;
     let mut data_pages: Vec<Vec<u32>> = Vec::with_capacity(plans.len());
     for (t, plan) in (0u32..).zip(&plans) {
         let mut pages = Vec::with_capacity(plan.len());
@@ -66,21 +92,28 @@ pub(crate) fn write_pdb(len_page: usize, rows: Vec<ExportRow>) -> Result<Pdb, En
         }
         data_pages.push(pages);
     }
-    let mut candidates = Vec::with_capacity(data_pages.len());
-    for (t, pages) in (0u32..).zip(&data_pages) {
-        candidates.push(if pages.is_empty() {
-            2 * t + 2
-        } else {
-            take(&mut next)?
-        });
+    // Empty tables' candidates at 2t + 2; the others' from `next`, in write order.
+    let order = table_order::<S>();
+    let mut candidates: Vec<u32> = (0u32..).zip(&data_pages).map(|(t, _)| 2 * t + 2).collect();
+    for &t in &order {
+        if !data_pages[t].is_empty() {
+            candidates[t] = take(&mut next)?;
+        }
     }
-    let mut in_order: Vec<u32> = data_pages.iter().flatten().copied().collect();
-    in_order.sort_unstable();
+    let in_order: Vec<u32> = match S::WRITE_ORDER {
+        Some(_) => order.iter().flat_map(|&t| data_pages[t].clone()).collect(),
+        None => {
+            let mut pages: Vec<u32> = data_pages.iter().flatten().copied().collect();
+            pages.sort_unstable();
+            pages
+        }
+    };
+    let sequences: BTreeMap<u32, usize> = in_order.iter().copied().zip(0..).collect();
     let sequence_of = |page: u32| {
-        let k = in_order.binary_search(&page).unwrap_or(0);
+        let k = sequences.get(&page).copied().unwrap_or(0);
         u32::try_from(k)
             .ok()
-            .and_then(|k| k.checked_add(FIRST_DATA_SEQUENCE))
+            .and_then(|k| k.checked_add(S::FIRST_DATA_SEQUENCE))
             .ok_or(EncodeError::LengthOverflow {
                 context: "pdb page sequence",
             })
@@ -119,62 +152,63 @@ pub(crate) fn write_pdb(len_page: usize, rows: Vec<ExportRow>) -> Result<Pdb, En
     Pdb::new(len, next_unused, sequence, tables, pages)
 }
 
-/// The number of tables in a written `export.pdb`: types 0 to 19, as on the real stick.
-const TABLE_COUNT: u32 = 20;
 /// `sequence` of every index page: 1 on the real stick's untouched ones.
 const INDEX_SEQUENCE: u32 = 1;
-/// `sequence` of the first data page written; the real stick's colour page has 2, the
-/// column page 3.
-const FIRST_DATA_SEQUENCE: u32 = 2;
+
+/// The schema's tables (as indices) in the order they are written: those of
+/// [`Schema::WRITE_ORDER`] first, then the others in type order.
+fn table_order<S: Schema>() -> Vec<usize> {
+    let count = usize::try_from(S::TABLE_COUNT).unwrap_or(usize::MAX);
+    let listed = S::WRITE_ORDER
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|&t| usize::try_from(t).ok());
+    let mut order: Vec<usize> = Vec::with_capacity(count);
+    for t in listed.chain(0..count) {
+        if t < count && !order.contains(&t) {
+            order.push(t);
+        }
+    }
+    order
+}
 
 /// The rows of one data page, as they are given to the page builder.
-enum PageRows {
-    /// Typed rows of a table.
-    Typed(ExportTable, Vec<ExportRow>),
+enum PageRows<R> {
+    /// Typed rows of a table of the given type.
+    Typed(u32, Vec<R>),
     /// Encoded rows of a table of the given type.
     Encoded(u32, Vec<HeapRow>),
 }
 
-impl PageRows {
+impl<R: PageRow> PageRows<R> {
     fn build(self, len_page: usize, links: PageLinks) -> Result<Page, EncodeError> {
         let whole = Transaction::WholePage;
         match self {
-            Self::Typed(table, rows) => build_data_page(len_page, table, rows, links, &whole),
+            Self::Typed(page_type, rows) => {
+                build_typed_page(len_page, page_type, rows, links, &whole)
+            }
             Self::Encoded(page_type, rows) => build_page(len_page, page_type, rows, links, &whole),
         }
     }
 }
 
-/// The type of the unnamed table 17, which holds fixed rows ([`table_17_rows`]).
-const TABLE_17: u32 = 17;
-/// The type of the unnamed table 18, which holds fixed rows ([`table_18_rows`]).
-const TABLE_18: u32 = 18;
-
-/// The data pages of each of the 20 tables, in type order: `rows` by table, the default
-/// colours if `rows` has none, and the fixed rows of the browse columns and tables 17 and
-/// 18, each table packed with [`pack`].
-fn plan_pages(len_page: usize, rows: Vec<ExportRow>) -> Result<Vec<Vec<PageRows>>, EncodeError> {
-    let mut by_table: Vec<Vec<ExportRow>> = (0..TABLE_COUNT).map(|_| Vec::new()).collect();
+/// The data pages of each of the schema's tables, in type order: `rows` by table, a
+/// table's [`Schema::default_rows`] if `rows` has none, or its [`Schema::fixed_rows`],
+/// each table packed with [`pack_rows`].
+fn plan_pages<S: Schema>(
+    len_page: usize,
+    rows: Vec<S::Row>,
+) -> Result<Vec<Vec<PageRows<S::Row>>>, EncodeError> {
+    let mut by_table: Vec<Vec<S::Row>> = (0..S::TABLE_COUNT).map(|_| Vec::new()).collect();
     for row in rows {
-        let t = usize::try_from(row.table().to_u32()).unwrap_or(usize::MAX);
+        let t = usize::try_from(row.page_type()).unwrap_or(usize::MAX);
         if let Some(table) = by_table.get_mut(t) {
             table.push(row);
         }
     }
-    let colors = &mut by_table[ExportTable::Colors.to_u32() as usize];
-    if colors.is_empty() {
-        *colors = default_colors();
-    }
     let mut plans = Vec::with_capacity(by_table.len());
-    for (t, rows) in (0u32..).zip(by_table) {
-        let table = ExportTable::from_u32(t);
-        let fixed = match t {
-            _ if table == ExportTable::Columns => Some(column_rows()?),
-            TABLE_17 => Some(table_17_rows()),
-            TABLE_18 => Some(table_18_rows()),
-            _ => None,
-        };
-        let plan = if let Some(rows) = fixed {
+    for (t, mut rows) in (0u32..).zip(by_table) {
+        let plan = if let Some(rows) = S::fixed_rows(t)? {
             let footprints: Vec<usize> = rows.iter().map(|row| row.footprint).collect();
             let counts = pack_footprints(len_page, &footprints)?;
             split(rows, &counts)
@@ -182,10 +216,13 @@ fn plan_pages(len_page: usize, rows: Vec<ExportRow>) -> Result<Vec<Vec<PageRows>
                 .map(|rows| PageRows::Encoded(t, rows))
                 .collect()
         } else {
-            let counts = pack(len_page, &rows)?;
+            if rows.is_empty() {
+                rows = S::default_rows(t);
+            }
+            let counts = pack_rows(len_page, &rows)?;
             split(rows, &counts)
                 .into_iter()
-                .map(|rows| PageRows::Typed(table, rows))
+                .map(|rows| PageRows::Typed(t, rows))
                 .collect()
         };
         plans.push(plan);
@@ -229,8 +266,9 @@ fn place(pages: &mut Vec<Option<Page>>, index: u32, page: Page) {
 #[cfg(test)]
 mod tests {
     use super::super::super::{
-        Artist, ArtistId, Color, ColorId, Genre, GenreId, Key, KeyId, PageBody,
+        Artist, ArtistId, Color, ColorId, ExportTable, Genre, GenreId, Key, KeyId, PageBody,
     };
+    use super::super::fixed::{default_colors, table_17_rows, table_18_rows};
     use super::*;
     use crate::pdb::Pdb;
     use crate::pdb::testutil::minimal_file;
@@ -415,6 +453,126 @@ mod tests {
         let pages = [pdb.page(1).unwrap(), pdb.page(2).unwrap()];
         assert_eq!(file_sequence(pages), 0x12);
         assert_eq!(file_sequence([]), 1);
+    }
+
+    /// A schema of three tables, to check that the layout rules hold for any table count:
+    /// table 0 takes the rows given, table 1 has a default row and table 2 a fixed one.
+    struct Toy;
+
+    /// A row of [`Toy`]: its table, and bytes whose first two are the `index_shift` when
+    /// the row has one.
+    #[derive(Debug, Clone, PartialEq)]
+    struct ToyRow {
+        table: u32,
+        shifted: bool,
+        bytes: Vec<u8>,
+    }
+
+    impl PageRow for ToyRow {
+        fn page_type(&self) -> u32 {
+            self.table
+        }
+
+        fn shift(&self) -> Option<u16> {
+            self.shifted
+                .then(|| u16::from_le_bytes([self.bytes[0], self.bytes[1]]))
+        }
+
+        fn with_shift(mut self, shift: u16) -> Self {
+            if self.shifted {
+                self.bytes[..2].copy_from_slice(&shift.to_le_bytes());
+            }
+            self
+        }
+
+        fn bytes(&self) -> Result<Vec<u8>, EncodeError> {
+            Ok(self.bytes.clone())
+        }
+
+        fn footprint(&self) -> Result<usize, EncodeError> {
+            Ok(self.bytes.len().next_multiple_of(4))
+        }
+    }
+
+    impl Schema for Toy {
+        type Row = ToyRow;
+        const TABLE_COUNT: u32 = 3;
+
+        fn fixed_rows(page_type: u32) -> Result<Option<Vec<HeapRow>>, EncodeError> {
+            Ok((page_type == 2).then(|| {
+                vec![HeapRow {
+                    bytes: vec![9; 8],
+                    footprint: 12,
+                }]
+            }))
+        }
+
+        fn default_rows(page_type: u32) -> Vec<ToyRow> {
+            let row = ToyRow {
+                table: 1,
+                shifted: false,
+                bytes: vec![7; 5],
+            };
+            if page_type == 1 {
+                vec![row]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
+    #[test]
+    fn any_schema_is_laid_out_by_the_same_rules() {
+        // Six rows of 100 bytes: four fill a 512-byte page, two go on a further page.
+        let rows: Vec<ToyRow> = (0..6u8)
+            .map(|k| ToyRow {
+                table: 0,
+                shifted: true,
+                bytes: vec![k; 100],
+            })
+            .collect();
+        let bytes = write_file::<Toy>(LEN, rows).unwrap().to_bytes().unwrap();
+        let pdb = Pdb::from_bytes(&bytes).unwrap();
+        let pointers: Vec<[u32; 4]> = pdb
+            .tables()
+            .iter()
+            .map(|t| {
+                [
+                    t.raw_type(),
+                    t.empty_candidate(),
+                    t.first_page(),
+                    t.last_page(),
+                ]
+            })
+            .collect();
+        // Index pages at 2t + 1, first data pages at 2t + 2, the further page from
+        // 2 × 3 + 1, then the candidates in type order.
+        assert_eq!(pointers, [[0, 8, 1, 7], [1, 9, 3, 4], [2, 10, 5, 6]]);
+        assert_eq!((pdb.page_count(), pdb.next_unused_page()), (8, 11));
+        let table0: Vec<Vec<u8>> = pdb
+            .pages_of(&pdb.tables()[0])
+            .flat_map(|page| page.rows())
+            .map(|raw| raw.bytes()[..100].to_vec())
+            .collect();
+        assert_eq!(table0.len(), 6);
+        // `index_shift` is 0x20 × the slot on each page.
+        let shifts: Vec<[u8; 2]> = table0.iter().map(|r| [r[0], r[1]]).collect();
+        let slot = |k: u8| [0x20 * k, 0];
+        assert_eq!(
+            shifts,
+            [slot(0), slot(1), slot(2), slot(3), slot(0), slot(1)]
+        );
+        assert_eq!(table0[5][2..], [5; 98]);
+        let first = |t: usize| {
+            let pages: Vec<&Page> = pdb.pages_of(&pdb.tables()[t]).collect();
+            pages[1]
+                .rows()
+                .map(|r| r.bytes()[..5].to_vec())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(first(1), [vec![7; 5]]);
+        assert_eq!(first(2), [vec![9; 5]]);
+        assert_eq!(pdb.page(6).map(Page::used_size), Some(12));
     }
 
     #[test]

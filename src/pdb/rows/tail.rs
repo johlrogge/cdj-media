@@ -13,7 +13,7 @@ const FAR_FIELDS_LEN: usize = 4;
 
 /// Reads a row's own id: a non-zero `u32`. 0 is [`DecodeErrorKind::InvalidValue`] at the
 /// field, as a row id of 0 cannot be represented.
-pub(super) fn read_id<T>(
+pub(in crate::pdb) fn read_id<T>(
     r: &mut Reader<'_>,
     context: &'static str,
     new: fn(u32) -> Option<T>,

@@ -29,10 +29,12 @@ use crate::encoding::{Bpm, Millis};
 use crate::error::{EncodeError, Error};
 use crate::layout::{
     AnlzPath, ArtworkPath, ContentPath, ContentPathAllocator, StickPath, anlz_folder,
-    audio_path_tag, export_pdb_path,
+    audio_path_tag, export_ext_pdb_path, export_pdb_path,
 };
 use crate::pdb::model::{Dangling, RecordId, Reference};
-use crate::pdb::{ColorId, Database, ExportRow, FileType, PlaylistId, TrackFields, TrackId};
+use crate::pdb::{
+    ColorId, Database, ExportRow, ExtDatabase, FileType, PlaylistId, TrackFields, TrackId,
+};
 
 /// The JPEG start-of-image marker, the only part of an artwork image that is checked.
 const JPEG_SOI: [u8; 2] = [0xff, 0xd8];
@@ -219,6 +221,12 @@ pub struct NewTrack {
     pub release_date: String,
     /// Lyricist.
     pub lyricist: String,
+    /// Message; empty by default.
+    pub message: String,
+    /// The track's My Tags, written to `exportExt.pdb` (ADR-023); none by default. Each
+    /// category and tag is found by its exact name or inserted, in first-seen order; a tag
+    /// given twice is one link.
+    pub my_tags: Vec<MyTagName>,
     /// Play count.
     pub play_count: u16,
     /// The date added; the builder's date when `None`.
@@ -227,11 +235,23 @@ pub struct NewTrack {
     pub analysis_date: Option<ExportDate>,
 }
 
+/// A My Tag of a [`NewTrack`], by name: a tag `name` in the category `category`, such as
+/// rekordbox's "Genre" / "Techno". Neither may be empty.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct MyTagName {
+    /// The category's name.
+    pub category: String,
+    /// The tag's name, within its category.
+    pub name: String,
+}
+
 /// Builds a whole export in memory: see the [module documentation](self).
 #[derive(Debug, Clone)]
 pub struct ExportBuilder {
     date: ExportDate,
     database: Database,
+    /// The My Tags of the tracks added (ADR-023).
+    tags: ExtDatabase,
     /// The audio file paths allocated so far.
     paths: ContentPathAllocator,
     /// The number of the next analysis file in each analysis folder used so far.
@@ -252,6 +272,7 @@ impl ExportBuilder {
         Self {
             date,
             database,
+            tags: ExtDatabase::new(),
             paths: ContentPathAllocator::new(),
             anlz_numbers: BTreeMap::new(),
             files: BTreeMap::new(),
@@ -296,6 +317,7 @@ impl ExportBuilder {
     /// - [`Waveform::Envelope`] of another length than
     ///   [`WaveformDetail::entries_for`] the frames and sample rate
     ///   (`"waveform envelope length"`);
+    /// - a [`MyTagName`] with an empty category or name (`"pdb ext tag name"`);
     ///
     /// [`EncodeError::LengthOverflow`] (`"pdb page heap"`) when the track's row, or the row
     /// of one of its names, doesn't fit an empty page, as [`Database::to_pdb`] would refuse
@@ -410,6 +432,7 @@ impl ExportBuilder {
             date_added: date(track.date_added),
             release_date: track.release_date.clone(),
             lyricist: track.lyricist.clone(),
+            message: track.message.clone(),
             play_count: track.play_count,
             mix_name: track.mix_name.clone(),
             analysis_path: dat_path.as_str().to_owned(),
@@ -430,8 +453,12 @@ impl ExportBuilder {
                 context: "track color",
             });
         }
+        let tags = self.tagged(&track.my_tags, id)?;
 
         // Nothing fails from here on.
+        if let Some(tags) = tags {
+            self.tags = tags;
+        }
         let allocated = self.paths.allocate(own);
         assert_eq!(allocated, content, "allocate gives the peeked path");
         // At most `MAX_ANLZ_INDEX`, which `for_content` took, so this doesn't overflow.
@@ -477,6 +504,26 @@ impl ExportBuilder {
         }
         self.destinations.push((id, content));
         Ok(id)
+    }
+
+    /// The export's My Tags with track `id` tagged with `names`, found or inserted in the
+    /// order given; `None` when `names` is empty, which changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`ExtDatabase::find_or_insert_category`] and
+    /// [`ExtDatabase::find_or_insert_tag`].
+    fn tagged(&self, names: &[MyTagName], id: TrackId) -> Result<Option<ExtDatabase>, EncodeError> {
+        if names.is_empty() {
+            return Ok(None);
+        }
+        let mut tags = self.tags.clone();
+        for name in names {
+            let category = tags.find_or_insert_category(&name.category)?;
+            let tag = tags.find_or_insert_tag(category, &name.name)?;
+            tags.tag_track(id, tag);
+        }
+        Ok(Some(tags))
     }
 
     /// Adds an empty playlist named `name` to the folder `parent`, or to the root for
@@ -550,17 +597,24 @@ impl ExportBuilder {
         Ok(())
     }
 
-    /// Builds the export: `export.pdb`, and the files of the tracks added. The builder is
-    /// left as it was, so a caller can add more and build again.
+    /// Builds the export: `export.pdb`, the files of the tracks added, and, when a track
+    /// has a My Tag ([`NewTrack::my_tags`]), `exportExt.pdb` ([`ExtDatabase::to_pdb`],
+    /// ADR-023). An export without tags has no `exportExt.pdb`. The builder is left as it
+    /// was, so a caller can add more and build again.
     ///
     /// # Errors
     ///
     /// The errors of [`Database::to_pdb`]: a playlist or folder whose parent the export
-    /// doesn't have is [`EncodeError::DanglingReference`].
+    /// doesn't have is [`EncodeError::DanglingReference`]; and those of
+    /// [`ExtDatabase::to_pdb`].
     pub fn build(&self) -> Result<Export, EncodeError> {
         let pdb = self.database.to_pdb()?.to_bytes()?;
         let mut files = self.files.clone();
         files.insert(export_pdb_path(), pdb);
+        if self.tags.tagged_tracks().next().is_some() {
+            let ext = self.tags.to_pdb()?.to_bytes()?;
+            files.insert(export_ext_pdb_path(), ext);
+        }
         Ok(Export {
             files,
             destinations: self.destinations.clone(),
@@ -686,8 +740,8 @@ pub struct Export {
 }
 
 impl Export {
-    /// Every file of the export, by path, in path order: `export.pdb`, one `.DAT` and one
-    /// `.EXT` per track, and the artwork images.
+    /// Every file of the export, by path, in path order: `export.pdb`, `exportExt.pdb` when
+    /// a track has My Tags, one `.DAT` and one `.EXT` per track, and the artwork images.
     pub fn files(&self) -> impl Iterator<Item = (&StickPath, &[u8])> + '_ {
         self.files
             .iter()
