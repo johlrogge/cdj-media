@@ -23,6 +23,20 @@ impl ArtworkPath {
         let path = format!("/PIONEER/Artwork/{:05}/a{id}.jpg", id / 20 + 1);
         StickPath::parse(&path).expect("an artwork path is a valid stick path")
     }
+
+    /// The path of the large (240×240) variant of the image at `path`: `_m` inserted before
+    /// the file name's extension, or appended when it has none, as rekordbox names it
+    /// (`c1.jpg` and `c1_m.jpg`). `None` when the name would be too long.
+    pub fn large(path: &StickPath) -> Option<StickPath> {
+        let text = path.as_str();
+        let name_at = text.len() - path.file_name().len();
+        // A dot that is not the name's first character starts the extension.
+        let at = text[name_at..]
+            .rfind('.')
+            .filter(|&dot| dot > 0)
+            .map_or(text.len(), |dot| name_at + dot);
+        StickPath::parse(&format!("{}_m{}", &text[..at], &text[at..])).ok()
+    }
 }
 
 #[cfg(test)]
@@ -50,6 +64,38 @@ mod tests {
         for (id, rest) in cases {
             assert_eq!(path(id), format!("/PIONEER/Artwork/{rest}"), "{id}");
         }
+    }
+
+    fn large(path: &str) -> Option<String> {
+        ArtworkPath::large(&StickPath::parse(path).unwrap()).map(|p| p.to_string())
+    }
+
+    #[test]
+    fn the_large_variant_has_m_before_the_extension() {
+        let cases = [
+            (
+                "/PIONEER/Artwork/00001/c1.jpg",
+                "/PIONEER/Artwork/00001/c1_m.jpg",
+            ),
+            (
+                "/PIONEER/Artwork/00002/a20.jpg",
+                "/PIONEER/Artwork/00002/a20_m.jpg",
+            ),
+            (
+                "/PIONEER/Artwork/00001/c1.x.png",
+                "/PIONEER/Artwork/00001/c1.x_m.png",
+            ),
+            // No extension, also when only a directory has a dot.
+            ("/PIONEER/Art.work/c1", "/PIONEER/Art.work/c1_m"),
+            // A leading dot starts no extension.
+            ("/PIONEER/.jpg", "/PIONEER/.jpg_m"),
+        ];
+        for (path, expected) in cases {
+            assert_eq!(large(path).as_deref(), Some(expected), "{path}");
+        }
+        // A 255-unit name, the longest; with `_m` it is too long.
+        let long = format!("/{}.jpg", "a".repeat(251));
+        assert_eq!(large(&long), None);
     }
 
     proptest! {
