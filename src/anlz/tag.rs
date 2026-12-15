@@ -13,7 +13,10 @@
 
 use std::fmt;
 
-use super::{AudioPath, BeatGrid, CueList, TinyWaveformPreview, WaveformDetail, WaveformPreview};
+use super::{
+    AudioPath, BeatGrid, CueList, ExtendedCues, SongStructure, TinyWaveformPreview, WaveformDetail,
+    WaveformPreview,
+};
 use crate::bytes::{Reader, Writer};
 use crate::error::{DecodeContext, DecodeError, DecodeErrorKind, EncodeError};
 
@@ -69,13 +72,13 @@ impl FourCc {
     }
 
     /// Whether this crate decodes tags with this code into a typed [`Tag`] variant rather
-    /// than [`Tag::Raw`]: `PPTH`, `PQTZ`, `PCOB`, `PWAV`, `PWV2` and `PWV3`.
+    /// than [`Tag::Raw`]: `PPTH`, `PQTZ`, `PCOB`, `PWAV`, `PWV2`, `PWV3`, `PCO2` and `PSSI`.
     pub const fn is_typed(self) -> bool {
         // Keep in step with the match in `Tag::decode`: every code it types is listed here,
         // or `RawTag::new` would accept a code that decodes as a typed variant.
         matches!(
             &self.0,
-            b"PPTH" | b"PQTZ" | b"PCOB" | b"PWAV" | b"PWV2" | b"PWV3"
+            b"PPTH" | b"PQTZ" | b"PCOB" | b"PWAV" | b"PWV2" | b"PWV3" | b"PCO2" | b"PSSI"
         )
     }
 }
@@ -119,6 +122,10 @@ pub enum Tag {
     TinyWaveformPreview(TinyWaveformPreview),
     /// `PWV3`: the waveform detail.
     WaveformDetail(WaveformDetail),
+    /// `PCO2`: an extended hot cue or memory point list (ADR-025).
+    ExtendedCues(ExtendedCues),
+    /// `PSSI`: the phrase analysis, unmasked (ADR-025).
+    SongStructure(SongStructure),
     /// A tag this crate does not type, kept as raw bytes.
     Raw(RawTag),
 }
@@ -133,6 +140,8 @@ impl Tag {
             Self::WaveformPreview(_) => FourCc::PWAV,
             Self::TinyWaveformPreview(_) => FourCc::PWV2,
             Self::WaveformDetail(_) => FourCc::PWV3,
+            Self::ExtendedCues(_) => FourCc::PCO2,
+            Self::SongStructure(_) => FourCc::PSSI,
             Self::Raw(raw) => raw.fourcc(),
         }
     }
@@ -148,6 +157,8 @@ impl Tag {
             FourCc::PWAV => WaveformPreview::decode(frame).map(Self::WaveformPreview),
             FourCc::PWV2 => TinyWaveformPreview::decode(frame).map(Self::TinyWaveformPreview),
             FourCc::PWV3 => WaveformDetail::decode(frame).map(Self::WaveformDetail),
+            FourCc::PCO2 => ExtendedCues::decode(frame).map(Self::ExtendedCues),
+            FourCc::PSSI => SongStructure::decode(frame).map(Self::SongStructure),
             _ => Ok(Self::Raw(RawTag::from(frame))),
         }
     }
@@ -161,6 +172,8 @@ impl Tag {
             Self::WaveformPreview(preview) => preview.encode(w),
             Self::TinyWaveformPreview(preview) => preview.encode(w),
             Self::WaveformDetail(detail) => detail.encode(w),
+            Self::ExtendedCues(cues) => cues.encode(w),
+            Self::SongStructure(structure) => structure.encode(w),
             Self::Raw(raw) => raw.encode(w),
         }
     }
@@ -414,11 +427,11 @@ mod tests {
 
     #[test]
     fn raw_tag_getters_and_tag_fourcc() {
-        let raw = RawTag::new(FourCc::PCO2, vec![1, 2], vec![3]).unwrap();
-        assert_eq!(raw.fourcc(), FourCc::PCO2);
+        let raw = RawTag::new(FourCc::PWV4, vec![1, 2], vec![3]).unwrap();
+        assert_eq!(raw.fourcc(), FourCc::PWV4);
         assert_eq!(raw.header(), [1, 2]);
         assert_eq!(raw.body(), [3]);
-        assert_eq!(Tag::Raw(raw).fourcc(), FourCc::PCO2);
+        assert_eq!(Tag::Raw(raw).fourcc(), FourCc::PWV4);
     }
 
     #[test]
@@ -430,15 +443,17 @@ mod tests {
             FourCc::PWAV,
             FourCc::PWV2,
             FourCc::PWV3,
+            FourCc::PCO2,
+            FourCc::PSSI,
         ];
         for typed in typed {
-            assert!(typed.is_typed());
+            assert!(typed.is_typed(), "{typed}");
             assert_eq!(RawTag::new(typed, vec![], vec![]), None);
         }
         let untyped = [
             FourCc::PVBR,
             FourCc::PWV4,
-            FourCc::PCO2,
+            FourCc::PQT2,
             FourCc::new(*b"ZZZZ"),
         ];
         for untyped in untyped {
@@ -464,6 +479,14 @@ mod tests {
             (
                 Tag::WaveformDetail(WaveformDetail::new(vec![])),
                 FourCc::PWV3,
+            ),
+            (
+                Tag::ExtendedCues(ExtendedCues::new(super::super::CueListKind::Hot, vec![])),
+                FourCc::PCO2,
+            ),
+            (
+                Tag::SongStructure(SongStructure::new(1, 0, 0, vec![])),
+                FourCc::PSSI,
             ),
         ];
         for (tag, code) in typed {

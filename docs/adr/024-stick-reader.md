@@ -3,7 +3,8 @@
 ## Status
 
 Accepted (2026-12-14). Issue #8, phase 2 (0.4.0). Builds on ADR-023 (My Tags) and the
-`Database` model (ADR-009, ADR-016).
+`Database` model (ADR-009, ADR-016). Amended for 0.5.0: see "Amendment (0.5.0): nothing
+dropped, issues in music terms".
 
 ## Context
 
@@ -138,7 +139,8 @@ impl<S: StickSource> Stick<S> {
   - an `exportExt.pdb` that doesn't decode (My Tags are then empty, and the failure is
     reported);
   - playlist-tree nodes the walk from the root never reaches (`UnreachablePlaylist`), such
-    as parent loops or children of a playlist;
+    as parent loops or children of a playlist (superseded in 0.5.0: such nodes are shown
+    at the top level, see the amendment);
   - track file paths that aren't valid stick paths (`BadAudioPath`), whose `audio.path`
     is then `None`.
 - `Issue` implements `Display`. Its struct variants are `#[non_exhaustive]`.
@@ -154,6 +156,46 @@ impl<S: StickSource> Stick<S> {
   It also depends on `export`, for `impl StickSource for Export` and the shared value types
   `ExportDate` and `MyTagName`.
 - `Database` is not extended with music-level views: it stays the per-file model.
+
+### Amendment (0.5.0): nothing dropped, issues in music terms
+
+MDMA (2026-12-14) shows issues to users and must not lose playlists, cues or dates. 0.5.0
+may break the API.
+
+- **Playlists are never dropped.** A node the walk from the root doesn't reach is *lifted*
+  to the root when its parent is missing, when its parent is a playlist, or when it is the
+  lowest id of a loop of parents. Every other unreached node hangs under its parent, so
+  every node is placed exactly once and the walk ends. The root's own nodes come first, by
+  sort order then id; lifted nodes follow, by id. Each lifted node is an
+  `Issue::PlaylistMoved { playlist, reason: Misplacement }`, where `Misplacement` is
+  `MissingFolder(PlaylistId)`, `InPlaylist(PlaylistName)` or `FolderLoop`. This replaces
+  `UnreachablePlaylist` and the `PlaylistParent` dangling reference. There is no synthetic
+  folder: it would need an id that doesn't join to `database()` and a made-up name.
+- **Cues:** an entry of a hot-cue list (`PCOB` or `PCO2`) with `hot_cue` 0 is a memory cue
+  (ADR-025: 0 means memory). It follows the memory list's own entries, in file order.
+- **Dates:** `date_added` and `analysis_date` are `Option<StickDate>`, where `StickDate` is
+  `Date(ExportDate)` for a valid `YYYY-MM-DD` and `Text(String)` otherwise, as stored. They
+  are `None` only when empty. `release_date` stays `Option<String>`.
+- **Issues speak music terms.** `Stick` resolves the context when it opens the stick:
+  - `TrackName { id, title, artist }` and `PlaylistName { id, path, kind }` name what is
+    wrong. `path` is the node's path in `playlists()`.
+  - Variants, each with its raw ids:
+    - `MissingTrackDetail { track, detail: TrackDetail }`; `TrackDetail` is one variant per
+      track reference, each with its typed id;
+    - `MissingAlbumArtist`, `PlaylistMoved` and `MissingPlaylistTrack { playlist, position,
+      track }`;
+    - `EntriesOfMissingPlaylist`, one per missing playlist. It covers its entries' missing
+      tracks too;
+    - `MissingMyTagCategory`, `MissingMyTag` and `TaggedTrackMissing { track, tags }`;
+    - `Unreadable` and `BadAudioPath { track: TrackName, error }`.
+  - `Display` reads like `playlist 'Sets/Warm' lists a track the stick doesn't have at
+    position 3`.
+  - The raw `Dangling` and `ExtDangling` values are no longer `Issue` variants. They stay
+    reachable through `database().dangling_references()` and
+    `ext_database().dangling_references()`.
+- **Alternative rejected:** wrapping the raw `Dangling` with a context of optional fields. It
+  allows context that doesn't fit the reference, and it still makes callers match on
+  `Reference`, a storage concept (issue #8).
 
 ## Why
 
@@ -174,6 +216,8 @@ impl<S: StickSource> Stick<S> {
 ## Consequences
 
 - **Release:** a minor release, 0.4.0. The low-level API is unchanged.
+- **0.5.0** breaks `Issue`, `TrackInfo`'s dates and `playlists()` (lifted nodes); see the
+  amendment.
 - **Tests:**
   - in memory: build with `ExportBuilder`, open the `Export` with `Stick`, and compare with
     `TrackInfo`;

@@ -86,9 +86,9 @@ impl CueListKind {
     }
 }
 
-/// The hot cue slot a [`Cue`] is assigned to.
+/// The hot cue slot a [`Cue`] or [`ExtendedCue`](super::ExtendedCue) is assigned to.
 ///
-/// `Other` values may become named variants later, e.g. hot cues D to H.
+/// `Other` values may become named variants later.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum HotCueSlot {
@@ -98,9 +98,20 @@ pub enum HotCueSlot {
     B,
     /// Hot cue C: `hot_cue` 3.
     C,
-    /// Any other `hot_cue`. Real `.DAT` files only use A to C. [`HotCueSlot::from_u32`]
-    /// never returns `Other(0..=3)`; if built by hand, `Other(0)` is stored as 0 and reads
-    /// back as no slot, and `Other(1..=3)` read back as `A` to `C`.
+    /// Hot cue D: `hot_cue` 4, only in the `.EXT` `PCO2` list (ADR-025).
+    D,
+    /// Hot cue E: `hot_cue` 5, only in the `.EXT` `PCO2` list.
+    E,
+    /// Hot cue F: `hot_cue` 6, only in the `.EXT` `PCO2` list.
+    F,
+    /// Hot cue G: `hot_cue` 7, only in the `.EXT` `PCO2` list.
+    G,
+    /// Hot cue H: `hot_cue` 8, only in the `.EXT` `PCO2` list.
+    H,
+    /// Any other `hot_cue`. Real `.DAT` files only use A to C, and `PCO2` lists A to H.
+    /// [`HotCueSlot::from_u32`] never returns `Other(0..=8)`; if built by hand, `Other(0)`
+    /// is stored as 0 and reads back as no slot, and `Other(1..=8)` read back as `A` to
+    /// `H`.
     Other(u32),
 }
 
@@ -112,6 +123,11 @@ impl HotCueSlot {
             1 => Some(Self::A),
             2 => Some(Self::B),
             3 => Some(Self::C),
+            4 => Some(Self::D),
+            5 => Some(Self::E),
+            6 => Some(Self::F),
+            7 => Some(Self::G),
+            8 => Some(Self::H),
             other => Some(Self::Other(other)),
         }
     }
@@ -122,6 +138,11 @@ impl HotCueSlot {
             Self::A => 1,
             Self::B => 2,
             Self::C => 3,
+            Self::D => 4,
+            Self::E => 5,
+            Self::F => 6,
+            Self::G => 7,
+            Self::H => 8,
             Self::Other(other) => other,
         }
     }
@@ -1017,8 +1038,27 @@ mod tests {
         }
         assert_eq!(HotCueSlot::from_u32(0), None);
         assert_eq!(HotCueSlot::from_u32(1), Some(HotCueSlot::A));
-        for v in [1, 2, 3, 4, u32::MAX] {
+        for v in [1, 2, 3, 4, 8, 9, u32::MAX] {
             assert_eq!(HotCueSlot::from_u32(v).map(HotCueSlot::to_u32), Some(v));
         }
+    }
+
+    #[test]
+    fn slots_d_to_h_are_named() {
+        let named = [
+            HotCueSlot::A,
+            HotCueSlot::B,
+            HotCueSlot::C,
+            HotCueSlot::D,
+            HotCueSlot::E,
+            HotCueSlot::F,
+            HotCueSlot::G,
+            HotCueSlot::H,
+        ];
+        for (raw, slot) in (1..).zip(named) {
+            assert_eq!(HotCueSlot::from_u32(raw), Some(slot));
+            assert_eq!(slot.to_u32(), raw);
+        }
+        assert_eq!(HotCueSlot::from_u32(9), Some(HotCueSlot::Other(9)));
     }
 }

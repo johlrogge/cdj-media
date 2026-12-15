@@ -9,11 +9,20 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use cdj_media::ReadErrorKind;
+use cdj_media::anlz::{CueSpan, HotCueSlot};
+use cdj_media::encoding::Millis;
+use cdj_media::pdb::TrackId;
 use cdj_media::stick::{
-    ArtworkVariant, DirectorySource, ImageFormat, Issue, PlaylistKind, PlaylistNode, Stick,
+    ArtworkVariant, CueColor, DirectorySource, HotCue, ImageFormat, Issue, MemoryCue, PlaylistKind,
+    PlaylistNode, Stick,
 };
 
-const FIXTURES: [&str; 3] = ["rekordbox-hw1", "rekordbox-calib16-dedup", "real-stick"];
+const FIXTURES: [&str; 4] = [
+    "rekordbox-hw1",
+    "rekordbox-calib16-dedup",
+    "real-stick",
+    "rekordbox-cues",
+];
 
 fn open(stick: &str) -> Option<Stick<DirectorySource>> {
     let root: PathBuf = common::local_fixture(stick)?;
@@ -25,11 +34,15 @@ fn issue_kinds(issues: &[Issue]) -> BTreeMap<&'static str, usize> {
     let mut kinds = BTreeMap::new();
     for issue in issues {
         let kind = match issue {
-            Issue::Dangling(_) => "dangling",
-            Issue::ExtDangling(_) => "ext dangling",
+            Issue::MissingTrackDetail { .. } => "missing track detail",
+            Issue::MissingAlbumArtist { .. } => "missing album artist",
+            Issue::MissingPlaylistTrack { .. } => "missing playlist track",
+            Issue::EntriesOfMissingPlaylist { .. } => "entries of missing playlist",
+            Issue::MissingMyTagCategory { .. } => "missing My Tag category",
+            Issue::MissingMyTag { .. } => "missing My Tag",
             Issue::TaggedTrackMissing { .. } => "tagged track missing",
             Issue::Unreadable(_) => "unreadable",
-            Issue::UnreachablePlaylist { .. } => "unreachable playlist",
+            Issue::PlaylistMoved { .. } => "playlist moved",
             Issue::BadAudioPath { .. } => "bad audio path",
             _ => "other",
         };
@@ -56,7 +69,8 @@ fn shape(nodes: &[PlaylistNode], depth: usize) -> (usize, usize, usize, usize) {
     out
 }
 
-/// Every playlist and folder of the database reachable from the root, every entry kept.
+/// Every playlist and folder of the database is in the tree, misplaced ones at the top level,
+/// and every entry is kept.
 #[test]
 fn the_playlist_tree_holds_every_playlist_and_entry() {
     for stick_name in FIXTURES {
@@ -83,9 +97,10 @@ fn the_playlist_tree_holds_every_playlist_and_entry() {
     }
 }
 
-/// Every track with an artwork row gets its image. `rekordbox-calib16-dedup` has each
-/// image twice, `c{id}.jpg` and `c{id}_m.jpg`, and every track gets the large JPEG. The
-/// other fixtures hold no image files (`artwork_local.rs`), so every read is `Missing`.
+/// Every track with an artwork row gets its image. `rekordbox-calib16-dedup` and
+/// `rekordbox-cues` have each image twice, `c{id}.jpg` and `c{id}_m.jpg`, and every track
+/// gets the large JPEG. The other fixtures hold no image files (`artwork_local.rs`), so
+/// every read is `Missing`.
 #[test]
 fn every_track_with_artwork_reads_its_image() {
     for stick_name in FIXTURES {
@@ -118,7 +133,7 @@ fn every_track_with_artwork_reads_its_image() {
             .filter(|t| t.artwork_id().is_some())
             .count();
         assert!(rows > 0, "{stick_name}");
-        let expected = if stick_name == "rekordbox-calib16-dedup" {
+        let expected = if matches!(stick_name, "rekordbox-calib16-dedup" | "rekordbox-cues") {
             format!("{:?} {:?}", ArtworkVariant::Large, ImageFormat::Jpeg)
         } else {
             "missing".to_owned()
@@ -162,6 +177,110 @@ fn every_tracks_analysis_decodes() {
             "{stick_name}"
         );
     }
+}
+
+/// Phrases and extended cues reach `TrackAnalysis` (ADR-025): the tracks with a `PSSI` get
+/// phrases, and the hot cues carry rekordbox's default colours. Counts only.
+#[test]
+fn analyses_carry_phrases_and_extended_cues() {
+    let mut seen = Vec::new();
+    for stick_name in FIXTURES {
+        let Some(stick) = open(stick_name) else {
+            continue;
+        };
+        let (mut with_phrases, mut phrases, mut hot, mut coloured, mut named) = (0, 0, 0, 0, 0);
+        let mut moods: BTreeMap<String, usize> = BTreeMap::new();
+        let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+        let mut slots: BTreeMap<String, usize> = BTreeMap::new();
+        for track in stick.database().tracks() {
+            let Ok(Some(analysis)) = stick.analysis(track.id()) else {
+                continue;
+            };
+            hot += analysis.hot_cues.len();
+            for cue in &analysis.hot_cues {
+                coloured += usize::from(cue.color.is_some());
+                named += usize::from(cue.name.is_some());
+                *slots.entry(format!("{:?}", cue.slot)).or_default() += 1;
+            }
+            named += analysis
+                .memory_cues
+                .iter()
+                .filter(|cue| cue.name.is_some())
+                .count();
+            if let Some(p) = &analysis.phrases {
+                with_phrases += 1;
+                phrases += p.phrases.len();
+                *moods.entry(format!("{:?}", p.mood)).or_default() += 1;
+                for phrase in &p.phrases {
+                    let kind = format!("{:?}", phrase.kind);
+                    *kinds.entry(kind).or_default() += 1;
+                }
+            }
+        }
+        let report = format!(
+            "{stick_name}: {with_phrases} tracks with phrases ({phrases} phrases, moods \
+             {moods:?}, kinds {kinds:?}); {hot} hot cues ({coloured} coloured, slots \
+             {slots:?}); {named} named cues"
+        );
+        eprintln!("{report}");
+        // Every phrase kind is named for its mood.
+        assert!(
+            kinds.keys().all(|kind| !kind.starts_with("Unknown")),
+            "{report}"
+        );
+        // Pinned to the fixtures: (tracks with phrases, phrases, hot cues). Every hot cue
+        // comes from PCO2 with rekordbox's default colour; no fixture names a cue.
+        let expected = match stick_name {
+            "rekordbox-hw1" => (2, 41, 7),
+            "rekordbox-calib16-dedup" => (0, 0, 7),
+            "rekordbox-cues" => (0, 0, 2),
+            _ => (157, 3877, 163),
+        };
+        assert_eq!((with_phrases, phrases, hot), expected, "{report}");
+        assert_eq!((coloured, named), (hot, 0), "{report}");
+        seen.push(stick_name);
+    }
+    eprintln!("checked {}", seen.join(", "));
+}
+
+/// `rekordbox-cues` pins what rekordbox wrote for a hot loop and a memory loop: track 11
+/// has hot cue A as a 16-beat loop in rekordbox's orange, and one 16-beat memory loop
+/// without a colour. Looked up by id; names stay out of the output.
+#[test]
+fn rekordbox_cues_reads_track_11s_hot_and_memory_loops() {
+    let Some(stick) = open("rekordbox-cues") else {
+        return;
+    };
+    let id = TrackId::new(11).unwrap();
+    let analysis = stick
+        .analysis(id)
+        .unwrap_or_else(|e| panic!("rekordbox-cues: {e}"))
+        .expect("rekordbox-cues: track 11 has analysis");
+    let hot_loop = CueSpan::Loop {
+        start: Millis::new(283_096),
+        end: Millis::new(290_538),
+    };
+    assert_eq!(
+        analysis.hot_cues,
+        vec![
+            HotCue::new(HotCueSlot::A, hot_loop)
+                .with_color(CueColor::new(0, Some((0xff, 0x8c, 0x00))))
+                .with_loop_size(16, 1)
+        ]
+    );
+    let memory_loop = CueSpan::Loop {
+        start: Millis::new(387_282),
+        end: Millis::new(394_724),
+    };
+    assert_eq!(
+        analysis.memory_cues,
+        vec![MemoryCue::new(memory_loop).with_loop_size(16, 1)]
+    );
+    assert!(
+        stick.issues().is_empty(),
+        "rekordbox-cues: issues {:?}",
+        issue_kinds(stick.issues())
+    );
 }
 
 #[test]
